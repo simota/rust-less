@@ -87,6 +87,7 @@ make check      # fmt, clippy -D warnings, tests, scenario validation
 make parity     # 40 screen scenarios against captured GNU less output (needs tmux)
 make probe      # scripted end-to-end tasks, docs/fvi (needs tmux)
 make bench      # opt-in hot-path benchmarks
+make bench-e2e  # end-to-end timings and peak memory on 1.1 GB / 490 MB logs (docs/perf)
 ```
 
 Design notes, the parity contract and quality reports live in `docs/`.

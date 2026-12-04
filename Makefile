@@ -46,6 +46,14 @@ test: ## Unit + integration tests
 bench: ## Release-mode hot-path benchmarks (BENCH=<name> to pick one)
 	cargo test --release bench::$(BENCH) -- --ignored --nocapture --test-threads=1
 
+# End-to-end: drives the release binary on a pty over 1.1 GB / 490 MB
+# generated logs and times each user-visible step (see bench/e2e/README.md).
+E2E_FX ?= /tmp/rless-e2e-fixtures
+.PHONY: bench-e2e
+bench-e2e: release ## End-to-end pager timings + peak RSS on large logs (E2E_FX=dir)
+	test -f $(E2E_FX)/plain.log || python3 bench/e2e/gen_fixtures.py $(E2E_FX)
+	python3 bench/e2e/compare.py $(E2E_FX) 5 plain_open_G,plain_search_end,plain_G_g_search,plain_filter_G,plain_N_G,plain_M_G,jsonl_selector_G,jsonl_selector_search,jsonl_table_G,pipe_open_G current=$(BIN)
+
 .PHONY: install
 install: ## Install rless into $(PREFIX)/bin (default ~/.cargo/bin)
 	cargo install --path . --locked --force --root $(PREFIX)
