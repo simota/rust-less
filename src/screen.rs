@@ -646,7 +646,7 @@ pub fn render_window(
 /// the buffer line of the last row and whether every given line was shown
 /// in full.
 pub fn render_lines(
-    buffer: &Buffer,
+    buffer: &mut Buffer,
     lines: &[usize],
     content_rows: usize,
     opts: &RenderOpts,

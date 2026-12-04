@@ -67,6 +67,16 @@ impl LineFilter {
         }
         self.regex.is_match_bytes(line) != self.negate_regex
     }
+
+    /// A regex finding a match on every line this filter shows on
+    /// `format`, when there is one (a plain, not negated, regex filter):
+    /// lets a scan skip the lines it cannot show a run at a time.
+    pub fn candidates(&self, format: DetectedFormat) -> Option<&regex::Regex> {
+        if self.is_structured_on(format) || self.negate_regex {
+            return None;
+        }
+        self.regex.candidates()
+    }
 }
 
 /// A sortable cell value: numbers (and durations) order numerically and
@@ -156,19 +166,21 @@ impl ViewIndex {
         let total = buffer.lines_cached();
         let mut keyed: Vec<(SortKey, usize)> = Vec::new();
         let mut head = Vec::new();
-        for n in 1..=total {
-            let raw = buffer.line(n).expect("fully read");
+        let candidates = filter
+            .as_ref()
+            .filter(|_| !keep_first)
+            .and_then(|f| f.candidates(format));
+        buffer.scan_forward(1, candidates, |n, raw| {
             if keep_first && n == 1 {
                 head.push(1);
-                continue;
-            }
-            if filter
+            } else if filter
                 .as_ref()
                 .is_none_or(|f| f.matches(raw, format, &columns))
             {
                 keyed.push((key(raw), n));
             }
-        }
+            n >= total
+        })?;
         keyed.sort_by(|(a, _), (b, _)| match (a, b) {
             (SortKey::Missing, SortKey::Missing) => Ordering::Equal,
             (SortKey::Missing, _) => Ordering::Greater,
@@ -207,29 +219,37 @@ impl ViewIndex {
             .is_some_and(|(_, built)| buffer.lines_cached() > *built)
     }
 
-    fn visible(&self, n: usize, raw: &[u8]) -> bool {
-        (self.keep_first && n == 1)
-            || self
-                .filter
-                .as_ref()
-                .is_none_or(|f| f.matches(raw, self.format, &self.columns))
-    }
-
     /// Examines lines until at least `want` visible lines are known or the
     /// input ends.
     fn fill(&mut self, buffer: &mut Buffer, want: usize) -> Result<(), String> {
-        if self.sorted.is_some() {
+        if self.sorted.is_some() || self.lines.len() >= want {
             return Ok(());
         }
-        while self.lines.len() < want {
-            let n = self.scanned + 1;
-            buffer.ensure_lines_read(n)?;
-            let Some(raw) = buffer.line(n) else { break };
-            if self.visible(n, raw) {
-                self.lines.push(n);
+        if self.keep_first && self.scanned == 0 {
+            // The header row shows whatever the filter says.
+            buffer.ensure_lines_read(1)?;
+            if buffer.line(1).is_none() {
+                return Ok(());
             }
-            self.scanned = n;
+            self.lines.push(1);
+            self.scanned = 1;
+            if self.lines.len() >= want {
+                return Ok(());
+            }
         }
+        let candidates = self.filter.as_ref().and_then(|f| f.candidates(self.format));
+        let (filter, format, columns, lines) =
+            (&self.filter, self.format, &self.columns, &mut self.lines);
+        let stopped = buffer.scan_forward(self.scanned + 1, candidates, |n, raw| {
+            if filter
+                .as_ref()
+                .is_none_or(|f| f.matches(raw, format, columns))
+            {
+                lines.push(n);
+            }
+            lines.len() >= want
+        })?;
+        self.scanned = stopped.unwrap_or_else(|| buffer.lines_cached());
         Ok(())
     }
 
@@ -316,7 +336,63 @@ mod tests {
             contents.len() ^ (contents.as_ptr() as usize)
         ));
         std::fs::write(&path, contents).unwrap();
-        (Buffer::new(Source::File(path.clone())), path)
+        (Buffer::with_sizes(Source::File(path.clone()), 16, 32), path)
+    }
+
+    #[test]
+    fn filtered_views_show_exactly_the_lines_the_filter_matches() {
+        let mut text = String::new();
+        for n in 1..=500 {
+            text.push_str(match n % 9 {
+                0 => "ERROR boom\n",
+                1 => "info ok\n",
+                2 => "\n",
+                3 => "a\n",
+                4 => "b ERROR\n",
+                5 => "Error mixed case\n",
+                6 => "trailing end\n",
+                7 => "x b a\n",
+                _ => "nothing here at all\n",
+            });
+        }
+        text.push_str("final ERROR end");
+        let path = std::env::temp_dir().join(format!(
+            "rust-less-view-filter-eq-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, &text).unwrap();
+        let lines: Vec<&str> = text.split('\n').collect();
+        for src in [
+            "ERROR", "^ERROR", "end$", "^$", r"a\sb", "x*", "!ERROR", r"\AERROR",
+        ] {
+            for fold in [false, true] {
+                let filter = LineFilter::new(src, fold);
+                let expected: Vec<usize> = (1..=lines.len())
+                    .filter(|&n| {
+                        filter.matches(lines[n - 1].as_bytes(), DetectedFormat::PlainText, &[])
+                    })
+                    .collect();
+                for (scan, block) in [(1 << 18, 1 << 18), (16, 24), (3, 1)] {
+                    let mut buf = Buffer::with_sizes(Source::File(path.clone()), scan, block);
+                    let mut view = ViewIndex::filtered(
+                        filter.clone(),
+                        DetectedFormat::PlainText,
+                        Vec::new(),
+                        false,
+                    );
+                    // Filled a little at a time, as screens ask for it.
+                    let mut got = Vec::new();
+                    let mut pos = 0;
+                    while let Some(line) = view.line_at(&mut buf, pos).unwrap() {
+                        got.push(line);
+                        pos += 1;
+                    }
+                    assert_eq!(got, expected, "{src:?} fold {fold} block {block}");
+                    assert_eq!(view.known(&buf), (expected.len(), true));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

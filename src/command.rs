@@ -80,7 +80,8 @@ enum BellClass {
 /// The last search, kept for `n`/`N` and (regex only) match highlighting.
 #[derive(Debug, Clone)]
 enum SearchPattern {
-    Regex(Regex),
+    /// The pattern, and its `search::candidate_regex` (scan speed only).
+    Regex(Regex, Option<Regex>),
     /// A selector query (`/.status >= 500`) on a structured file.
     Structured(Query),
 }
@@ -1099,7 +1100,7 @@ impl App {
                 (1..=total).collect()
             }
         };
-        let buffer = &self.files[self.file_index].buffer;
+        let buffer = &mut self.files[self.file_index].buffer;
         let mut spans = Vec::new();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut numbers: Vec<f64> = Vec::new();
@@ -1562,11 +1563,12 @@ impl App {
         let top = self.top;
         let buffer = &mut self.files[self.file_index].buffer;
         buffer.ensure_lines_read(top + rows)?;
-        let widest = (top..top + rows)
-            .filter_map(|n| buffer.line(n))
-            .map(|raw| screen::line_display_width(raw, raw_ansi))
-            .max()
-            .unwrap_or(0);
+        let mut widest = 0;
+        for n in top..top + rows {
+            if let Some(raw) = buffer.line(n) {
+                widest = widest.max(screen::line_display_width(raw, raw_ansi));
+            }
+        }
         Ok(widest.saturating_sub(room))
     }
 
@@ -1593,8 +1595,8 @@ impl App {
                 .to_vec(),
             None => (1..=self.current().buffer.total_lines()?).collect(),
         };
-        let buffer = &self.files[self.file_index].buffer;
-        let write = || -> io::Result<()> {
+        let buffer = &mut self.files[self.file_index].buffer;
+        let mut write = || -> io::Result<()> {
             let mut w = io::BufWriter::new(std::fs::File::create(target)?);
             for &n in &lines {
                 w.write_all(buffer.line(n).unwrap_or_default())?;
@@ -1627,7 +1629,8 @@ impl App {
             .case_insensitive(fold)
             .build()
             .map_err(|_| "Invalid pattern".to_string())?;
-        self.run_search_regex(&pattern, dir, count, fresh)
+        let candidates = search::candidate_regex(pattern_src, fold);
+        self.run_search_regex(&pattern, candidates.as_ref(), dir, count, fresh)
     }
 
     fn repeat_search(&mut self, count: u64, reverse: bool) -> Result<(), String> {
@@ -1636,7 +1639,9 @@ impl App {
         };
         let dir = if reverse { dir.reversed() } else { dir };
         match pattern {
-            SearchPattern::Regex(re) => self.run_search_regex(&re, dir, count, false),
+            SearchPattern::Regex(re, cand) => {
+                self.run_search_regex(&re, cand.as_ref(), dir, count, false)
+            }
             SearchPattern::Structured(q) => self.run_search_query(&q, dir, count, false),
         }
     }
@@ -1672,6 +1677,7 @@ impl App {
             search::find_by(
                 buffer,
                 |line| query.matches_fields(line, format, &columns),
+                None,
                 dir,
                 start,
                 fresh,
@@ -1703,6 +1709,7 @@ impl App {
     fn run_search_regex(
         &mut self,
         pattern: &Regex,
+        candidates: Option<&Regex>,
         dir: Direction,
         count: u64,
         fresh: bool,
@@ -1718,12 +1725,15 @@ impl App {
         } else {
             let start = self.search_start(dir, fresh);
             let buffer = &mut self.current().buffer;
-            search::find(buffer, pattern, dir, start, fresh, count)?
+            search::find(buffer, pattern, candidates, dir, start, fresh, count)?
         };
         // Remember only the typed search: storing the reversed direction
         // of an `N` would make a following `n` run backwards too.
         if fresh {
-            self.last_search = Some((SearchPattern::Regex(pattern.clone()), dir));
+            self.last_search = Some((
+                SearchPattern::Regex(pattern.clone(), candidates.cloned()),
+                dir,
+            ));
         }
         match found {
             Some(line) => {
@@ -1950,7 +1960,7 @@ impl App {
         let render_opts = self.render_opts();
         let top = self.top;
         let highlight = match &self.last_search {
-            Some((SearchPattern::Regex(re), _)) => Some(re),
+            Some((SearchPattern::Regex(re, _), _)) => Some(re),
             _ => None,
         };
         let buffer = &mut self.files[self.file_index].buffer;
@@ -2001,10 +2011,10 @@ impl App {
             None => Vec::new(),
         };
         let highlight = match &self.last_search {
-            Some((SearchPattern::Regex(re), _)) => Some(re),
+            Some((SearchPattern::Regex(re, _), _)) => Some(re),
             _ => None,
         };
-        let buffer = &self.files[self.file_index].buffer;
+        let buffer = &mut self.files[self.file_index].buffer;
         let (rows, bottom, complete) =
             screen::render_lines(buffer, &lines, content_rows, &render_opts, highlight);
         for (i, row) in rows.iter().enumerate() {

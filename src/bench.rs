@@ -211,8 +211,10 @@ fn bench_search_forward_regex() {
     let mut b = Buffer::new(Source::File(path.clone()));
     b.ensure_full_read().unwrap();
     let re = regex::Regex::new("line 999999 of").unwrap();
+    // As the pager searches: with the pattern's candidate regex.
+    let cand = search::candidate_regex("line 999999 of", false);
     run("search_forward_regex_1m", 5, || {
-        let f = search::find(&mut b, &re, Direction::Forward, 1, true, 1).unwrap();
+        let f = search::find(&mut b, &re, cand.as_ref(), Direction::Forward, 1, true, 1).unwrap();
         assert_eq!(f, Some(999_999));
     });
     let _ = std::fs::remove_file(path);
@@ -223,11 +225,12 @@ fn bench_search_forward_regex() {
 fn bench_search_backward_near_top() {
     let path = plain_lines(1_000_000);
     let re = regex::Regex::new("line 3 of").unwrap();
+    let cand = search::candidate_regex("line 3 of", false);
     // Fresh buffer each time: measures what a `?` near the top of a
     // not-yet-fully-read file costs (cold, lazily-read buffer).
     run("search_backward_near_top_1m", 5, || {
         let mut b = Buffer::new(Source::File(path.clone()));
-        let f = search::find(&mut b, &re, Direction::Backward, 23, true, 1).unwrap();
+        let f = search::find(&mut b, &re, cand.as_ref(), Direction::Backward, 23, true, 1).unwrap();
         assert_eq!(f, Some(3));
     });
     let _ = std::fs::remove_file(path);

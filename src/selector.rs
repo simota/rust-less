@@ -78,6 +78,8 @@ pub struct RegexQuery {
     pub source: String,
     case_insensitive: bool,
     compiled: std::cell::OnceCell<Option<regex::Regex>>,
+    /// `search::candidate_regex` of the pattern, built on first use.
+    candidates: std::cell::OnceCell<Option<regex::Regex>>,
 }
 
 impl RegexQuery {
@@ -86,7 +88,19 @@ impl RegexQuery {
             source,
             case_insensitive,
             compiled: std::cell::OnceCell::new(),
+            candidates: std::cell::OnceCell::new(),
         }
+    }
+
+    /// A regex that finds a match on every line this query matches, for
+    /// scanning a run of lines at once (`Buffer::scan_forward`).
+    pub fn candidates(&self) -> Option<&regex::Regex> {
+        self.candidates
+            .get_or_init(|| {
+                self.regex()?;
+                crate::search::candidate_regex(&self.source, self.case_insensitive)
+            })
+            .as_ref()
     }
 
     pub fn regex(&self) -> Option<&regex::Regex> {
