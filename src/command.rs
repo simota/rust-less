@@ -1,7 +1,8 @@
-//! Main loop / state machine. Owns current top-of-window line, sticky
-//! half-window N, current file index and the multi-file list, the
-//! "first draw of this process" flag, and dispatches decoded `Action`s to
-//! `buffer`/`screen`/`search`/`prompt`.
+//! Main loop and pager state (`App`): the file list and each file's saved
+//! view, the window position, the search, filter and sort, the structured
+//! view of the current file, and pending messages. Decoded `Action`s are
+//! applied here; `buffer`, `view`, `search`, `screen`, `projection` and
+//! `prompt` do the reading, scanning and rendering.
 //!
 //! With no filter and no sort active, every command keeps the exact
 //! less-compatible line semantics the parity baseline checks. Once a filter
@@ -24,12 +25,12 @@ use regex::{Regex, RegexBuilder};
 use crate::buffer::{Buffer, Growth, Source};
 use crate::cli::{BellMode, CaseMode, KEYS_HELP, Options, PromptMode};
 use crate::input::{Action, Decoded, Decoder};
-use crate::projection::{ProjectionEngine, WindowLines, clip_to_width, escape_controls};
+use crate::projection::{Layout, ProjectionEngine, WindowLines, clip_to_width, escape_controls};
 use crate::prompt::{self, PromptContext};
 use crate::screen::{self, RenderOpts};
 use crate::search::{self, Direction};
 use crate::selector::Query;
-use crate::sniffer::{DetectedFormat, FormatSniffer};
+use crate::sniffer::{self, DetectedFormat};
 use crate::view::{LineFilter, SortKey, ViewIndex};
 
 struct FileEntry {
@@ -46,6 +47,10 @@ impl FileEntry {
             saved: None,
         }
     }
+
+    fn display(&self) -> Option<String> {
+        self.buffer.display_name()
+    }
 }
 
 /// The per-file part of the view, kept across file switches. The filter is
@@ -58,12 +63,6 @@ struct SavedView {
     focused_column: usize,
     sniffer_checked: bool,
     hscroll: usize,
-}
-
-impl FileEntry {
-    fn display(&self) -> Option<String> {
-        self.buffer.display_name()
-    }
 }
 
 /// Bell classes per §2 `prompt-error-bell`'s documented rule: `-q` silences
@@ -86,6 +85,17 @@ enum SearchPattern {
     Structured(Query),
 }
 
+impl SearchPattern {
+    /// The regex whose matches the text view highlights (a selector query
+    /// highlights nothing).
+    fn highlight(&self) -> Option<&Regex> {
+        match self {
+            SearchPattern::Regex(re, _) => Some(re),
+            SearchPattern::Structured(_) => None,
+        }
+    }
+}
+
 /// The column the view is sorted by.
 #[derive(Debug, Clone, PartialEq)]
 struct SortSpec {
@@ -106,9 +116,6 @@ struct Position {
     file: usize,
     line: usize,
 }
-
-/// How many leading lines the format sniffer and column derivation sample.
-const SNIFF_SAMPLE_LINES: usize = 16;
 
 /// How often follow mode looks for new input.
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
@@ -135,8 +142,17 @@ pub struct App {
     file_index: usize,
     top: usize,
     sticky_half: Option<u64>,
-    first_render_done: bool,
-    filename_shown: bool,
+    /// False until the view first moves (another line at the top, another
+    /// file, or a filter, sort or follow taking over the screen). Until
+    /// then a short input is drawn bottom-anchored with no `~` filler, as
+    /// less draws its first screen (§3 item 1); afterwards top-anchored
+    /// with `~` filler. Drawing alone never sets it: a redraw that moves
+    /// nothing (a failed scroll at the end) keeps the first layout.
+    moved_since_start: bool,
+    /// The next prompt is the first one for the current file, which shows
+    /// the file name (`?n` in less's prompts).
+    show_filename: bool,
+    /// A message shown in place of the prompt until the next key.
     pending_message: Option<String>,
     last_search: Option<(SearchPattern, Direction)>,
     width: u16,
@@ -153,7 +169,6 @@ pub struct App {
     /// Lines shown while a filter or sort is active (derived state: `None`
     /// whenever it must be rebuilt).
     view: Option<ViewIndex>,
-    case: CaseMode,
     /// Index into `projection.columns` of the column-mode focus.
     focused_column: usize,
     /// Whether the current file's format has been sniffed (once per file,
@@ -162,7 +177,8 @@ pub struct App {
     marks: HashMap<char, Position>,
     /// Where the last jump (g, G, search, mark) started, for `''`.
     previous_position: Option<Position>,
-    /// Display columns scrolled off to the left.
+    /// Display columns scrolled off to the left (text view under `-S`,
+    /// and the table view).
     hscroll: usize,
     following: bool,
     overlay: Option<Overlay>,
@@ -185,17 +201,15 @@ impl App {
                 .map(|p: &PathBuf| FileEntry::new(Source::File(p.clone())))
                 .collect()
         };
-        let mut projection = ProjectionEngine::new(DetectedFormat::PlainText);
-        projection.raw_ansi = opts.raw_control_chars;
-        let case = opts.case;
+        let projection = ProjectionEngine::new(DetectedFormat::PlainText, opts.raw_control_chars);
         App {
             opts,
             files,
             file_index: 0,
             top: 1,
             sticky_half: None,
-            first_render_done: false,
-            filename_shown: true,
+            moved_since_start: false,
+            show_filename: true,
             pending_message: None,
             last_search: None,
             width: 80,
@@ -206,7 +220,6 @@ impl App {
             filter: None,
             sort: None,
             view: None,
-            case,
             focused_column: 0,
             sniffer_checked: false,
             marks: HashMap::new(),
@@ -331,7 +344,7 @@ impl App {
                     continue;
                 }
                 if let Err(msg) = self.apply(action) {
-                    self.pending_message = Some(format!("{}  (press RETURN)", msg));
+                    self.pending_message = Some(press_return(msg));
                 }
             }
         }
@@ -460,7 +473,7 @@ impl App {
                         }
                     }
                     Err(msg) => {
-                        self.pending_message = Some(format!("{}  (press RETURN)", msg));
+                        self.pending_message = Some(press_return(msg));
                         self.ring_bell(out, BellClass::Error)?;
                     }
                 }
@@ -495,13 +508,10 @@ impl App {
         overlay.top = overlay.top.min(max_top);
     }
 
-    /// Dispatches `action`, then marks the fresh-process bottom-anchor
-    /// window closed once the view actually moves (top-of-window line or
-    /// current file changes). §3 item 1's flag must NOT be consumed by the
-    /// mere act of drawing: `prompt-error-bell-*` shows a failed EOF-clamp
-    /// `j` (no-op, screen byte-identical) must still redraw bottom-anchored
-    /// with no tilde — only a real position/file change may switch to
-    /// top-anchor+tilde on the next draw.
+    /// Dispatches `action`; once it moves the view (another top line or
+    /// file) sets `moved_since_start` and, for a jump, remembers where it
+    /// started for `''`. (`prompt-error-bell-*`: a failed `j` at the end
+    /// moves nothing and keeps the first screen's layout.)
     fn apply(&mut self, action: Action) -> Result<(), String> {
         let old_top = self.top;
         let old_file_index = self.file_index;
@@ -521,7 +531,7 @@ impl App {
         let result = self.apply_inner(action);
         let moved = self.top != old_top || self.file_index != old_file_index;
         if result.is_ok() && moved {
-            self.first_render_done = true;
+            self.moved_since_start = true;
             if is_jump {
                 self.previous_position = Some(before);
             }
@@ -545,20 +555,8 @@ impl App {
             }
         }
         match action {
-            Action::ScrollLines(n) => {
-                let proposed = shift(self.top, n);
-                self.top = self.clamp_relative(proposed)?;
-            }
-            Action::ScrollWindow(n, forward) => {
-                let mag = n.unwrap_or(self.content_rows() as u64) as i64;
-                let signed = if forward { mag } else { -mag };
-                let proposed = shift(self.top, signed);
-                self.top = self.clamp_relative(proposed)?;
-            }
-            Action::ScrollHalfWindow(n, forward) => {
-                let mag = self.half_window_magnitude(n);
-                let signed = if forward { mag } else { -mag };
-                let proposed = shift(self.top, signed);
+            Action::ScrollLines(_) | Action::ScrollWindow(..) | Action::ScrollHalfWindow(..) => {
+                let proposed = shift(self.top, self.scroll_distance(&action));
                 self.top = self.clamp_relative(proposed)?;
             }
             Action::GotoLine(n) => {
@@ -571,12 +569,7 @@ impl App {
                 }
                 None => {
                     let total = self.current().buffer.total_lines()?;
-                    let content_rows = self.content_rows();
-                    self.top = if total > content_rows {
-                        total - content_rows + 1
-                    } else {
-                        1
-                    };
+                    self.top = last_page_top(total, self.content_rows());
                 }
             },
             Action::SearchInput(pattern, dir, count) => {
@@ -632,7 +625,7 @@ impl App {
                 self.view = None;
                 self.pending_message = Some(format!("Format: {}", next.name()));
             }
-            Action::ToggleColumnMode => {
+            Action::EnterColumnMode => {
                 self.focused_column = 0;
             }
             Action::PrevColumn => {
@@ -701,17 +694,12 @@ impl App {
                 }
                 self.switch_file(target as i64 - self.file_index as i64)?;
             }
-            Action::HScrollHome => {
-                self.hscroll = 0;
-                self.projection.hscroll = 0;
-            }
+            Action::HScrollHome => self.hscroll = 0,
             Action::HScrollEnd => {
-                if !self.opts.chop_long_lines && !self.table_shown() {
-                    self.pending_message =
-                        Some("Nothing to scroll: lines wrap (try -S)".to_string());
-                } else {
+                if self.can_scroll_sideways() {
                     self.hscroll = self.max_hscroll()?;
-                    self.projection.hscroll = self.hscroll;
+                } else {
+                    self.pending_message = Some(NO_SIDEWAYS_SCROLL.to_string());
                 }
             }
             Action::Quit => unreachable!("handled by caller"),
@@ -719,14 +707,24 @@ impl App {
         Ok(())
     }
 
-    fn half_window_magnitude(&mut self, n: Option<u64>) -> i64 {
-        (match n {
-            Some(v) => {
-                self.sticky_half = Some(v);
-                v
+    /// Signed distance (lines, or rows of a view) of a relative scroll:
+    /// `j`/`k` by their count, a window (`f`/`b`) by the count or the
+    /// content rows, a half window (`d`/`u`) by the count, which also
+    /// becomes the new half-window default, or that default.
+    fn scroll_distance(&mut self, action: &Action) -> i64 {
+        let (magnitude, forward) = match *action {
+            Action::ScrollLines(n) => return n,
+            Action::ScrollWindow(n, forward) => (n.unwrap_or(self.content_rows() as u64), forward),
+            Action::ScrollHalfWindow(n, forward) => {
+                if let Some(v) = n {
+                    self.sticky_half = Some(v);
+                }
+                (self.half_window(), forward)
             }
-            None => self.half_window(),
-        }) as i64
+            _ => unreachable!("not a relative scroll: {action:?}"),
+        };
+        let magnitude = magnitude.min(i64::MAX as u64) as i64;
+        if forward { magnitude } else { -magnitude }
     }
 
     /// Relative-scroll clamp: reads just far enough ahead to know whether
@@ -741,12 +739,7 @@ impl App {
         let buffer = &mut self.current().buffer;
         buffer.ensure_lines_read(lookahead)?;
         if buffer.is_eof() {
-            let total = buffer.lines_cached();
-            let max_top = if total > content_rows {
-                total - content_rows + 1
-            } else {
-                1
-            };
+            let max_top = last_page_top(buffer.lines_cached(), content_rows);
             Ok(proposed.max(1).min(max_top))
         } else {
             Ok(proposed.max(1))
@@ -797,12 +790,10 @@ impl App {
             return Ok(());
         }
         let columns = self.column_names();
+        let sort = self.sort.clone().filter(|_| self.sort_applies());
         let buffer = &mut self.files[self.file_index].buffer;
         let format = self.projection.format;
-        let keep_first = matches!(format, DetectedFormat::Csv | DetectedFormat::Tsv);
-        let sort = self.sort.clone().filter(|s| {
-            format.is_structured() && self.projection.columns.iter().any(|c| c.name == s.column)
-        });
+        let keep_first = format.has_header_line();
         let view = match sort {
             Some(spec) => {
                 let proj = &self.projection;
@@ -835,15 +826,14 @@ impl App {
     /// Column names of a positional (CSV/TSV) file, for selector queries;
     /// empty for formats whose fields carry their own keys.
     fn column_names(&self) -> Vec<String> {
-        match self.projection.format {
-            DetectedFormat::Csv | DetectedFormat::Tsv => self
-                .projection
-                .columns
-                .iter()
-                .map(|c| c.name.clone())
-                .collect(),
-            _ => Vec::new(),
+        if !self.projection.format.has_header_line() {
+            return Vec::new();
         }
+        self.projection
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
     }
 
     fn view_and_buffer(&mut self) -> (&mut ViewIndex, &mut Buffer) {
@@ -895,27 +885,21 @@ impl App {
         let Some(pos) = self.normalize_view_top()? else {
             return Ok(()); // nothing visible: nowhere to go
         };
-        let rows = self.content_rows() as i64;
+        let rows = self.content_rows();
         let delta = match action {
-            Action::ScrollLines(n) => n,
-            Action::ScrollWindow(n, forward) => {
-                let mag = n.map_or(rows, |v| v as i64);
-                if forward { mag } else { -mag }
-            }
-            Action::ScrollHalfWindow(n, forward) => {
-                let mag = self.half_window_magnitude(n);
-                if forward { mag } else { -mag }
+            Action::ScrollLines(_) | Action::ScrollWindow(..) | Action::ScrollHalfWindow(..) => {
+                self.scroll_distance(&action)
             }
             Action::GotoLine(None) => return self.view_move_to(0),
             Action::GotoLine(Some(n)) | Action::GotoLast(Some(n)) => return self.view_goto(n),
             Action::GotoLast(None) => {
                 let (view, buffer) = self.view_and_buffer();
                 let total = view.total(buffer)?;
-                return self.view_move_to(total.saturating_sub(rows as usize));
+                return self.view_move_to(total.saturating_sub(rows));
             }
             _ => unreachable!("only navigation reaches here"),
         };
-        self.view_move_to((pos as i64 + delta).max(0) as usize)
+        self.view_move_to((pos as i64).saturating_add(delta).max(0) as usize)
     }
 
     /// `N g` in a view: row N of a sorted view; in a filtered view, buffer
@@ -1001,7 +985,7 @@ impl App {
             self.pending_message = Some("Filter cleared".to_string());
             return Ok(());
         }
-        let filter = LineFilter::new(buf, self.case.folds(buf));
+        let filter = LineFilter::new(buf, self.opts.case.folds(buf));
         let format = self.projection.format;
         // Reject before applying: a pattern that cannot compile matches
         // nothing and would blank the view silently.
@@ -1015,7 +999,7 @@ impl App {
         };
         self.filter = Some(filter);
         self.view = None;
-        self.first_render_done = true;
+        self.moved_since_start = true;
         self.ensure_view()?;
         let shown = escape_controls(buf, false);
         self.pending_message = Some(match self.normalize_view_top()? {
@@ -1046,8 +1030,7 @@ impl App {
             }),
         };
         self.view = None;
-        self.first_render_done = true;
-        self.projection.sorted_by = self.sort.as_ref().map(|s| (s.column.clone(), s.descending));
+        self.moved_since_start = true;
         if self.sort.is_some()
             && let Some(col) = self.projection.columns.get_mut(self.focused_column)
         {
@@ -1090,7 +1073,7 @@ impl App {
         let name = col.name.clone();
         self.ensure_view()?;
         let format = self.projection.format;
-        let skip_header = matches!(format, DetectedFormat::Csv | DetectedFormat::Tsv);
+        let skip_header = format.has_header_line();
         let lines: Vec<usize> = match self.view.as_mut() {
             Some(view) => view
                 .all_lines(&mut self.files[self.file_index].buffer)?
@@ -1195,7 +1178,7 @@ impl App {
     fn start_follow(&mut self) -> Result<(), String> {
         self.current().buffer.set_follow(true);
         self.following = true;
-        self.first_render_done = true;
+        self.moved_since_start = true;
         if let Err(e) = self.follow_to_end() {
             self.stop_follow();
             return Err(e);
@@ -1214,11 +1197,17 @@ impl App {
     fn follow_to_end(&mut self) -> Result<(), String> {
         let growth = self.current().buffer.poll_growth()?;
         if growth == Growth::Reset {
-            self.view = None;
-            self.top = 1;
-            self.projection.expanded_lines.clear();
+            self.forget_line_positions();
         }
         self.apply_inner(Action::GotoLast(None))
+    }
+
+    /// The input was re-read from its start (`Growth::Reset`): line
+    /// numbers may now name other lines, so drop what refers to them.
+    fn forget_line_positions(&mut self) {
+        self.view = None;
+        self.top = 1;
+        self.projection.expanded_lines.clear();
     }
 
     /// One follow-mode poll; true when the screen needs a redraw.
@@ -1227,7 +1216,7 @@ impl App {
             Ok(g) => g,
             Err(e) => {
                 self.stop_follow();
-                self.pending_message = Some(format!("{e}  (press RETURN)"));
+                self.pending_message = Some(press_return(e));
                 return true;
             }
         };
@@ -1235,14 +1224,12 @@ impl App {
             return false;
         }
         if growth == Growth::Reset {
-            self.view = None;
-            self.top = 1;
-            self.projection.expanded_lines.clear();
+            self.forget_line_positions();
             self.pending_message =
                 Some("File was truncated or replaced: reading it again".to_string());
         }
         if let Err(e) = self.apply_inner(Action::GotoLast(None)) {
-            self.pending_message = Some(format!("{e}  (press RETURN)"));
+            self.pending_message = Some(press_return(e));
         }
         true
     }
@@ -1260,7 +1247,7 @@ impl App {
         match buffer.read_ready(want) {
             Ok(grew) => grew || (was_open && !buffer.is_open_stream()),
             Err(e) => {
-                self.pending_message = Some(format!("{e}  (press RETURN)"));
+                self.pending_message = Some(press_return(e));
                 true
             }
         }
@@ -1297,7 +1284,6 @@ impl App {
                 self.opts.chop_long_lines = !self.opts.chop_long_lines;
                 if !self.opts.chop_long_lines {
                     self.hscroll = 0;
-                    self.projection.hscroll = 0;
                 }
                 format!("Chop long lines: {}", on_off(self.opts.chop_long_lines))
             }
@@ -1307,17 +1293,17 @@ impl App {
                 } else {
                     CaseMode::Always
                 };
-                self.case = if self.case == wanted {
+                self.opts.case = if self.opts.case == wanted {
                     CaseMode::Sensitive
                 } else {
                     wanted
                 };
                 if let Some(f) = &self.filter {
                     let source = f.source.clone();
-                    self.filter = Some(LineFilter::new(&source, self.case.folds(&source)));
+                    self.filter = Some(LineFilter::new(&source, self.opts.case.folds(&source)));
                     self.view = None;
                 }
-                match self.case {
+                match self.opts.case {
                     CaseMode::Sensitive => "Case: searches and filters match case".to_string(),
                     CaseMode::Smart => {
                         "Case: ignored unless the pattern has an uppercase letter".to_string()
@@ -1340,9 +1326,15 @@ impl App {
         self.use_projection() && self.tabular_view
     }
 
+    /// Sideways scrolling needs something cut on the right: chopped lines
+    /// (`-S`) or the table view. Wrapped lines hide nothing.
+    fn can_scroll_sideways(&self) -> bool {
+        self.opts.chop_long_lines || self.table_shown()
+    }
+
     fn horizontal_scroll(&mut self, n: Option<u64>, right: bool) {
-        if !self.opts.chop_long_lines && !self.table_shown() {
-            self.pending_message = Some("Nothing to scroll: lines wrap (try -S)".to_string());
+        if !self.can_scroll_sideways() {
+            self.pending_message = Some(NO_SIDEWAYS_SCROLL.to_string());
             return;
         }
         let step = n.map_or((self.width as usize / 2).max(1), |v| v as usize);
@@ -1351,7 +1343,6 @@ impl App {
         } else {
             self.hscroll.saturating_sub(step)
         };
-        self.projection.hscroll = self.hscroll;
     }
 
     /// In the table view, scrolls sideways just enough to show the focused
@@ -1387,7 +1378,6 @@ impl App {
         } else if end > self.hscroll + width {
             self.hscroll = end.saturating_sub(width).min(start);
         }
-        self.projection.hscroll = self.hscroll;
     }
 
     /// `N%`: N percent into the view (rows of a filtered or sorted view,
@@ -1403,9 +1393,8 @@ impl App {
             return self.view_move_to(pos);
         }
         let total = self.current().buffer.total_lines()?;
-        let rows = self.content_rows();
-        let last_page = total.saturating_sub(rows) + 1;
-        self.top = (total * percent / 100).clamp(1, last_page.max(1));
+        let last_page = last_page_top(total, self.content_rows());
+        self.top = (total * percent / 100).clamp(1, last_page);
         Ok(())
     }
 
@@ -1535,9 +1524,9 @@ impl App {
             execute!(out, EnterAlternateScreen)?;
         }
         self.pending_message = match status {
-            Ok(s) if s.success() => self.reload().err().map(|e| format!("{e}  (press RETURN)")),
-            Ok(s) => Some(format!("Editor exited with {s}  (press RETURN)")),
-            Err(e) => Some(format!("Cannot run {}: {e}  (press RETURN)", argv[0])),
+            Ok(s) if s.success() => self.reload().err().map(press_return),
+            Ok(s) => Some(press_return(format!("Editor exited with {s}"))),
+            Err(e) => Some(press_return(format!("Cannot run {}: {e}", argv[0]))),
         };
         self.draw(out)
     }
@@ -1556,8 +1545,7 @@ impl App {
                 .sum();
             return Ok(scrolling.saturating_sub(width.saturating_sub(pinned)));
         }
-        let number_width = if self.opts.line_numbers { 8 } else { 0 };
-        let room = width.saturating_sub(number_width).max(1);
+        let room = self.render_opts().text_width();
         let raw_ansi = self.opts.raw_control_chars;
         let rows = self.content_rows();
         let top = self.top;
@@ -1616,7 +1604,7 @@ impl App {
         count: u64,
         fresh: bool,
     ) -> Result<(), String> {
-        let fold = self.case.folds(pattern_src);
+        let fold = self.opts.case.folds(pattern_src);
         // A selector query only means something on a structured file; on
         // plain text `/.status >= 500` is an ordinary regex, as in less.
         if self.projection.format.is_structured() {
@@ -1684,10 +1672,22 @@ impl App {
                 count,
             )?
         };
-        // Only an original `/`/`?` (with the direction it was typed in) is
-        // remembered; `N` reverses relative to it, never to itself.
-        if fresh {
-            self.last_search = Some((SearchPattern::Structured(query.clone()), dir));
+        let typed = fresh.then(|| SearchPattern::Structured(query.clone()));
+        self.finish_search(found, typed, dir)
+    }
+
+    /// Moves to the line a search `found`. A typed `/`/`?` (`typed`, with
+    /// the direction it was typed in) becomes the search `n`/`N` repeat;
+    /// a repeat is not stored, since `N` reverses relative to the typed
+    /// direction, never to itself.
+    fn finish_search(
+        &mut self,
+        found: Option<usize>,
+        typed: Option<SearchPattern>,
+        dir: Direction,
+    ) -> Result<(), String> {
+        if let Some(pattern) = typed {
+            self.last_search = Some((pattern, dir));
         }
         match found {
             Some(line) => {
@@ -1727,21 +1727,8 @@ impl App {
             let buffer = &mut self.current().buffer;
             search::find(buffer, pattern, candidates, dir, start, fresh, count)?
         };
-        // Remember only the typed search: storing the reversed direction
-        // of an `N` would make a following `n` run backwards too.
-        if fresh {
-            self.last_search = Some((
-                SearchPattern::Regex(pattern.clone(), candidates.cloned()),
-                dir,
-            ));
-        }
-        match found {
-            Some(line) => {
-                self.top = line;
-                Ok(())
-            }
-            None => Err("Pattern not found".to_string()),
-        }
+        let typed = fresh.then(|| SearchPattern::Regex(pattern.clone(), candidates.cloned()));
+        self.finish_search(found, typed, dir)
     }
 
     fn switch_file(&mut self, delta: i64) -> Result<(), String> {
@@ -1754,8 +1741,7 @@ impl App {
         }
         self.stop_follow();
         // Keep how this file was being viewed, for coming back to it.
-        let mut fresh = ProjectionEngine::new(DetectedFormat::PlainText);
-        fresh.raw_ansi = self.opts.raw_control_chars;
+        let fresh = ProjectionEngine::new(DetectedFormat::PlainText, self.opts.raw_control_chars);
         let saved = SavedView {
             top: self.top,
             projection: std::mem::replace(&mut self.projection, fresh),
@@ -1768,7 +1754,7 @@ impl App {
         self.files[self.file_index].saved = Some(saved);
         self.file_index = target as usize;
         self.top = 1;
-        self.filename_shown = true;
+        self.show_filename = true;
         self.last_search = None;
         self.view = None;
         // A file seen before comes back as it was left (position, format,
@@ -1784,10 +1770,8 @@ impl App {
             self.sniffer_checked = v.sniffer_checked;
             self.hscroll = v.hscroll;
         }
-        // A file switch always leaves the fresh-process bottom-anchor
-        // window (§3 item 1), regardless of whether `top` numerically
-        // changed (a fresh file also starts at line 1).
-        self.first_render_done = true;
+        // Another file is a move even when `top` is 1 again.
+        self.moved_since_start = true;
         Ok(())
     }
 
@@ -1843,7 +1827,7 @@ impl App {
             self.filter = None;
             self.sort = None;
             self.view = None;
-            self.pending_message = Some(format!("{e}  (press RETURN)"));
+            self.pending_message = Some(press_return(e));
         }
 
         let (bottom_line, at_eof) = if self.use_projection() {
@@ -1925,13 +1909,13 @@ impl App {
                 || self.sort_applies())
     }
 
-    /// The first `SNIFF_SAMPLE_LINES` lines of the current file (fewer if
+    /// The first `sniffer::SAMPLE_LINES` lines of the current file (fewer if
     /// it is shorter or unreadable; the read error itself surfaces on the
     /// draw that needs those lines).
     fn sample_lines(&mut self) -> Vec<Vec<u8>> {
         let buffer = &mut self.current().buffer;
-        let _ = buffer.ensure_lines_read(SNIFF_SAMPLE_LINES);
-        (1..=SNIFF_SAMPLE_LINES)
+        let _ = buffer.ensure_lines_read(sniffer::SAMPLE_LINES);
+        (1..=sniffer::SAMPLE_LINES)
             .map_while(|i| buffer.line(i).map(<[u8]>::to_vec))
             .collect()
     }
@@ -1942,7 +1926,7 @@ impl App {
         }
         self.sniffer_checked = true;
         let sample = self.sample_lines();
-        let detected = FormatSniffer::default().sniff(&sample);
+        let detected = sniffer::sniff(&sample);
         if detected.is_structured() {
             self.projection.set_format(detected);
             self.projection.update_columns_from_lines(&sample);
@@ -1959,22 +1943,15 @@ impl App {
         }
         let render_opts = self.render_opts();
         let top = self.top;
-        let highlight = match &self.last_search {
-            Some((SearchPattern::Regex(re, _), _)) => Some(re),
-            _ => None,
-        };
+        let highlight = self.last_search.as_ref().and_then(|(p, _)| p.highlight());
         let buffer = &mut self.files[self.file_index].buffer;
         let win = screen::render_window(buffer, top, content_rows, &render_opts, highlight)
             .map_err(io::Error::other)?;
 
-        // NOT consumed here: only `apply()` retires this flag, and only once
-        // the view actually moves (see its doc comment). A redraw that
-        // changes nothing (e.g. a failed EOF-clamp scroll) must keep
-        // rendering bottom-anchored.
-        let is_first_draw = !self.first_render_done;
+        let first_layout = !self.moved_since_start;
         let short_content = win.rows.len() < content_rows;
 
-        let blank_above = if short_content && is_first_draw {
+        let blank_above = if short_content && first_layout {
             content_rows - win.rows.len()
         } else {
             0
@@ -1985,7 +1962,7 @@ impl App {
             write_spans(out, row)?;
             row_idx += 1;
         }
-        if short_content && !is_first_draw {
+        if short_content && !first_layout {
             for r in row_idx..content_rows {
                 queue!(out, MoveTo(0, r as u16), Print("~"))?;
             }
@@ -2010,10 +1987,7 @@ impl App {
                 .to_vec(),
             None => Vec::new(),
         };
-        let highlight = match &self.last_search {
-            Some((SearchPattern::Regex(re, _), _)) => Some(re),
-            _ => None,
-        };
+        let highlight = self.last_search.as_ref().and_then(|(p, _)| p.highlight());
         let buffer = &mut self.files[self.file_index].buffer;
         let (rows, bottom, complete) =
             screen::render_lines(buffer, &lines, content_rows, &render_opts, highlight);
@@ -2047,9 +2021,18 @@ impl App {
             (Some(None), Some(view)) => WindowLines::View(view, usize::MAX),
             _ => WindowLines::From(self.top),
         };
+        let layout = Layout {
+            width,
+            tabular: self.tabular_view,
+            hscroll: self.hscroll,
+            sorted_by: self
+                .sort
+                .as_ref()
+                .map(|s| (s.column.as_str(), s.descending)),
+        };
         let win = self
             .projection
-            .render_window(buffer, lines, content_rows, width, self.tabular_view)
+            .render_window(buffer, lines, content_rows, &layout)
             .map_err(io::Error::other)?;
         let mut row = 0u16;
         if let Some(header) = &win.header {
@@ -2066,12 +2049,7 @@ impl App {
                 queue!(out, MoveTo(0, r as u16), Print("~"))?;
             }
         }
-        let bottom = if win.bottom_line == 0 {
-            self.top
-        } else {
-            win.bottom_line
-        };
-        Ok((bottom, win.at_eof))
+        Ok((win.bottom_line.unwrap_or(self.top), win.at_eof))
     }
 
     /// Status line of column mode: which column has focus (by name, with
@@ -2175,7 +2153,7 @@ impl App {
 
         let ctx = PromptContext {
             filename: filename.as_deref(),
-            show_filename: self.filename_shown,
+            show_filename: self.show_filename,
             file_index,
             file_count,
             top_line,
@@ -2189,7 +2167,7 @@ impl App {
         };
         let (text, highlighted) =
             prompt::render(self.pending_message.as_deref(), mode, &ctx, width);
-        self.filename_shown = false;
+        self.show_filename = false;
         (text, highlighted)
     }
 }
@@ -2233,6 +2211,24 @@ fn fmt_num(x: f64) -> String {
 
 /// Appended to feedback for a structured-only action taken on plain text.
 const PICK_FORMAT_HINT: &str = "s picks a format";
+
+/// Feedback for a sideways scroll that `can_scroll_sideways` refuses.
+const NO_SIDEWAYS_SCROLL: &str = "Nothing to scroll: lines wrap (try -S)";
+
+/// An error as the prompt row shows it: it stays until a key is pressed.
+fn press_return(msg: impl std::fmt::Display) -> String {
+    format!("{msg}  (press RETURN)")
+}
+
+/// The top line of the last page: the one that puts line `total` on the
+/// last content row (1 when everything fits on one page).
+fn last_page_top(total: usize, content_rows: usize) -> usize {
+    if total > content_rows {
+        total - content_rows + 1
+    } else {
+        1
+    }
+}
 
 #[cfg(test)]
 impl App {
@@ -2281,6 +2277,7 @@ fn write_standout<W: Write>(out: &mut W, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::temp_file;
 
     #[test]
     fn half_window_is_ceil_of_total_rows_not_content_rows() {
@@ -2304,27 +2301,6 @@ mod tests {
     // stream (locating crossterm's `MoveTo` CSI sequences) to check the
     // single highest-risk behavior in the spec (§3 item 1: fresh-process
     // bottom-anchor, no tilde) end-to-end, not just its constituent pieces.
-
-    fn temp_file(contents: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rust-less-cmd-test-{}-{}.txt",
-            std::process::id(),
-            rand_suffix()
-        ));
-        std::fs::write(&path, contents).unwrap();
-        path
-    }
-    fn rand_suffix() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
 
     fn test_opts(files: Vec<PathBuf>) -> Options {
         Options::for_files(files)
@@ -2698,8 +2674,9 @@ mod tests {
         assert_eq!(app.projection.format, DetectedFormat::JsonLines);
 
         // 2. Structured search: /.status >= 500 should jump directly to line 3
+        // (The decoder hands over the text typed after `/`.)
         app.apply(Action::SearchInput(
-            "/.status >= 500".to_string(),
+            ".status >= 500".to_string(),
             Direction::Forward,
             1,
         ))
@@ -3174,6 +3151,26 @@ mod tests {
     }
 
     #[test]
+    fn the_header_marks_a_sort_only_while_it_is_active() {
+        let path = scores_csv();
+        let mut app = app_for(&path, 80, 10);
+        feed(&mut app, "cH");
+        feed(&mut app, "xllsq");
+        assert!(drawn_rows(&mut app)[&0].contains("score↑"));
+        // Cycling the format all the way round drops the sort; the
+        // header must not keep its arrow.
+        feed(&mut app, "sssss");
+        assert_eq!(app.projection.format, DetectedFormat::Csv);
+        assert_eq!(app.sort, None);
+        let header = &drawn_rows(&mut app)[&0];
+        assert!(
+            header.contains("score") && !header.contains('↑'),
+            "{header}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn column_statistics_page_counts_values_and_summarises_numbers() {
         let path = scores_csv();
         let mut app = app_for(&path, 100, 16);
@@ -3306,7 +3303,7 @@ mod tests {
     fn save_writes_the_current_view_and_protects_existing_files() {
         let path = mixed_log();
         let mut app = app_for(&path, 60, 5);
-        let out = std::env::temp_dir().join(format!("rust-less-save-{}.log", rand_suffix()));
+        let out = crate::test_util::temp_path();
         let out_s = out.display().to_string();
         feed(&mut app, "&WARN\n");
         app.apply(Action::SaveView {
@@ -3649,7 +3646,7 @@ mod tests {
     #[test]
     fn esc_braces_scroll_to_the_end_of_the_longest_line_and_back() {
         let line = format!("start{}end", "-".repeat(100));
-        let path = temp_file(&format!("{line}\nshort\n"));
+        let path = temp_file(format!("{line}\nshort\n"));
         let mut opts = test_opts(vec![path.clone()]);
         opts.chop_long_lines = true;
         let mut app = App::new(opts);

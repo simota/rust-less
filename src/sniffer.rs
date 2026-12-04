@@ -1,7 +1,9 @@
-//! Statistical multi-line format sniffer for structured stream detection.
+//! Detects the format of an input (JSON lines, CSV, TSV, logfmt, or plain
+//! text) from its first lines.
 //!
-//! Evaluates candidate lines (up to 16 lines) against structural format heuristics
-//! (JSONL, CSV, TSV, Logfmt) with a configurable confidence threshold (default: 0.80).
+//! A format is chosen when at least `CONFIDENCE_THRESHOLD` of the non-blank
+//! sampled lines look like it; the formats are tried in the order JSON
+//! lines, TSV, CSV, logfmt, and plain text is the fallback.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DetectedFormat {
@@ -28,6 +30,13 @@ impl DetectedFormat {
         !matches!(self, Self::PlainText)
     }
 
+    /// CSV and TSV: fields are positional, and the first line of the input
+    /// is the header row that names them. (JSON-lines and logfmt fields
+    /// carry their own keys.)
+    pub fn has_header_line(&self) -> bool {
+        matches!(self, Self::Csv | Self::Tsv)
+    }
+
     pub fn next_cycle(&self) -> Self {
         match self {
             Self::PlainText => Self::JsonLines,
@@ -39,135 +48,80 @@ impl DetectedFormat {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SnifferConfig {
-    pub max_sample_lines: usize,
-    pub confidence_threshold: f64,
-}
+/// How many leading lines `sniff` looks at; callers that sample an input
+/// for detection (and for deriving its columns) read this many.
+pub const SAMPLE_LINES: usize = 16;
 
-impl Default for SnifferConfig {
-    fn default() -> Self {
-        Self {
-            max_sample_lines: 16,
-            confidence_threshold: 0.80,
+/// Share of the non-blank sampled lines that must look like a format.
+const CONFIDENCE_THRESHOLD: f64 = 0.80;
+
+/// The format of an input whose first lines are `sample_lines` (only the
+/// first `SAMPLE_LINES` are looked at).
+pub fn sniff<B: AsRef<[u8]>>(sample_lines: &[B]) -> DetectedFormat {
+    let sample = &sample_lines[..sample_lines.len().min(SAMPLE_LINES)];
+
+    let mut json_hits = 0;
+    let mut csv_comma_hits = 0;
+    let mut csv_tab_hits = 0;
+    let mut logfmt_hits = 0;
+    let mut non_empty_lines = 0;
+
+    // A delimited line counts only if it has as many delimiters as the
+    // first line that has any.
+    let mut first_comma_count: Option<usize> = None;
+    let mut first_tab_count: Option<usize> = None;
+
+    for line_ref in sample {
+        let trimmed = line_ref.as_ref().trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_lines += 1;
+
+        if is_likely_json_line(trimmed) {
+            json_hits += 1;
+        }
+
+        if is_likely_logfmt_line(trimmed) {
+            logfmt_hits += 1;
+        }
+
+        let comma_count = trimmed.iter().filter(|&&b| b == b',').count();
+        if comma_count > 0 && *first_comma_count.get_or_insert(comma_count) == comma_count {
+            csv_comma_hits += 1;
+        }
+
+        let tab_count = trimmed.iter().filter(|&&b| b == b'\t').count();
+        if tab_count > 0 && *first_tab_count.get_or_insert(tab_count) == tab_count {
+            csv_tab_hits += 1;
         }
     }
-}
 
-pub struct FormatSniffer {
-    config: SnifferConfig,
-}
-
-impl Default for FormatSniffer {
-    fn default() -> Self {
-        Self::new(SnifferConfig::default())
-    }
-}
-
-impl FormatSniffer {
-    pub fn new(config: SnifferConfig) -> Self {
-        Self { config }
+    if non_empty_lines == 0 {
+        return DetectedFormat::PlainText;
     }
 
-    /// Sniffs format from a slice of line byte slices.
-    pub fn sniff<B: AsRef<[u8]>>(&self, sample_lines: &[B]) -> DetectedFormat {
-        if sample_lines.is_empty() {
-            return DetectedFormat::PlainText;
-        }
+    // Positive whenever there is a non-blank line, so a format with no
+    // hits at all is never chosen.
+    let thresh = (non_empty_lines as f64) * CONFIDENCE_THRESHOLD;
 
-        let total = sample_lines.len().min(self.config.max_sample_lines);
-        let sample = &sample_lines[..total];
-
-        let mut json_hits = 0;
-        let mut csv_comma_hits = 0;
-        let mut csv_tab_hits = 0;
-        let mut logfmt_hits = 0;
-        let mut non_empty_lines = 0;
-
-        let mut first_comma_count: Option<usize> = None;
-        let mut first_tab_count: Option<usize> = None;
-
-        for line_ref in sample {
-            let line = line_ref.as_ref();
-            let trimmed = trim_ascii_whitespace(line);
-            if trimmed.is_empty() {
-                continue;
-            }
-            non_empty_lines += 1;
-
-            if is_likely_json_line(trimmed) {
-                json_hits += 1;
-            }
-
-            if is_likely_logfmt_line(trimmed) {
-                logfmt_hits += 1;
-            }
-
-            let comma_count = trimmed.iter().filter(|&&b| b == b',').count();
-            if comma_count > 0 {
-                match first_comma_count {
-                    None => {
-                        first_comma_count = Some(comma_count);
-                        csv_comma_hits += 1;
-                    }
-                    Some(expected) if expected == comma_count => {
-                        csv_comma_hits += 1;
-                    }
-                    _ => {}
-                }
-            }
-
-            let tab_count = trimmed.iter().filter(|&&b| b == b'\t').count();
-            if tab_count > 0 {
-                match first_tab_count {
-                    None => {
-                        first_tab_count = Some(tab_count);
-                        csv_tab_hits += 1;
-                    }
-                    Some(expected) if expected == tab_count => {
-                        csv_tab_hits += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if non_empty_lines == 0 {
-            return DetectedFormat::PlainText;
-        }
-
-        let thresh = (non_empty_lines as f64) * self.config.confidence_threshold;
-
-        if (json_hits as f64) >= thresh {
-            return DetectedFormat::JsonLines;
-        }
-
-        if (csv_tab_hits as f64) >= thresh && first_tab_count.unwrap_or(0) >= 1 {
-            return DetectedFormat::Tsv;
-        }
-
-        if (csv_comma_hits as f64) >= thresh && first_comma_count.unwrap_or(0) >= 1 {
-            return DetectedFormat::Csv;
-        }
-
-        if (logfmt_hits as f64) >= thresh {
-            return DetectedFormat::Logfmt;
-        }
-
-        DetectedFormat::PlainText
+    if (json_hits as f64) >= thresh {
+        return DetectedFormat::JsonLines;
     }
-}
 
-fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
+    if (csv_tab_hits as f64) >= thresh {
+        return DetectedFormat::Tsv;
     }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
+
+    if (csv_comma_hits as f64) >= thresh {
+        return DetectedFormat::Csv;
     }
-    &bytes[start..end]
+
+    if (logfmt_hits as f64) >= thresh {
+        return DetectedFormat::Logfmt;
+    }
+
+    DetectedFormat::PlainText
 }
 
 fn is_likely_json_line(line: &[u8]) -> bool {
@@ -201,56 +155,51 @@ mod tests {
 
     #[test]
     fn detects_jsonlines() {
-        let sniffer = FormatSniffer::default();
         let lines = vec![
             r#"{"ts":"2026-08-23T00:00:00Z","level":"info","msg":"service started"}"#,
             r#"{"ts":"2026-08-23T00:00:01Z","level":"warn","msg":"slow query","duration_ms":42}"#,
             r#"{"ts":"2026-08-23T00:00:02Z","level":"error","msg":"db failure","code":500}"#,
         ];
-        assert_eq!(sniffer.sniff(&lines), DetectedFormat::JsonLines);
+        assert_eq!(sniff(&lines), DetectedFormat::JsonLines);
     }
 
     #[test]
     fn detects_csv_with_consistent_commas() {
-        let sniffer = FormatSniffer::default();
         let lines = vec![
             "id,name,role,department",
             "1,Alice,Engineer,Platform",
             "2,Bob,Manager,Operations",
             "3,Charlie,Designer,Product",
         ];
-        assert_eq!(sniffer.sniff(&lines), DetectedFormat::Csv);
+        assert_eq!(sniff(&lines), DetectedFormat::Csv);
     }
 
     #[test]
     fn detects_tsv() {
-        let sniffer = FormatSniffer::default();
         let lines = vec![
             "id\tname\trole\tdepartment",
             "1\tAlice\tEngineer\tPlatform",
             "2\tBob\tManager\tOperations",
         ];
-        assert_eq!(sniffer.sniff(&lines), DetectedFormat::Tsv);
+        assert_eq!(sniff(&lines), DetectedFormat::Tsv);
     }
 
     #[test]
     fn detects_logfmt() {
-        let sniffer = FormatSniffer::default();
         let lines = vec![
             r#"ts=2026-08-23T00:00:00Z level=info msg="hello world" user_id=42"#,
             r#"ts=2026-08-23T00:00:01Z level=warn msg="retry attempt" attempt=3"#,
         ];
-        assert_eq!(sniffer.sniff(&lines), DetectedFormat::Logfmt);
+        assert_eq!(sniff(&lines), DetectedFormat::Logfmt);
     }
 
     #[test]
     fn plain_text_fallback_on_irregular_commas() {
-        let sniffer = FormatSniffer::default();
         let lines = vec![
             "This is a normal paragraph, with some commas.",
             "Another line, perhaps, but irregular in count, structure, and type.",
             "No commas here.",
         ];
-        assert_eq!(sniffer.sniff(&lines), DetectedFormat::PlainText);
+        assert_eq!(sniff(&lines), DetectedFormat::PlainText);
     }
 }

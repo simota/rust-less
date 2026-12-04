@@ -1,8 +1,8 @@
 # rust-less (binary: rless) — build, test, and differential-parity verification.
 #
-# Parity targets drive tmux, which needs a Unix socket. Agent sandboxes block
-# socket creation, so those targets must run outside the sandbox (a plain
-# terminal is fine). Targets are grouped below as sandbox-safe vs tmux.
+# Parity targets drive tmux, which needs to create a Unix socket: run them
+# where that is allowed (a plain terminal is fine; some agent sandboxes
+# forbid it). Targets are grouped below as sandbox-safe vs tmux.
 
 BIN            := target/release/rless
 REFERENCE      ?= /usr/bin/less
@@ -36,9 +36,6 @@ release: ## Release build (what parity verifies)
 test: ## Unit + integration tests
 	cargo test
 
-# Installs to $(PREFIX)/bin. `--locked` builds the dependency versions this
-# clone was parity-verified against; a resolver-picked newer set has not been
-# through the harness. Run `make parity` before installing.
 # Opt-in hot-path benchmarks (src/bench.rs): min/p50/p95 wall time and peak
 # RSS per benchmark. Run one benchmark per process (BENCH=<name>) when
 # comparing peak memory, and pin a CPU (taskset) when comparing runs.
@@ -54,6 +51,9 @@ bench-e2e: release ## End-to-end pager timings + peak RSS on large logs (E2E_FX=
 	test -f $(E2E_FX)/plain.log || python3 bench/e2e/gen_fixtures.py $(E2E_FX)
 	python3 bench/e2e/compare.py $(E2E_FX) 5 plain_open_G,plain_search_end,plain_G_g_search,plain_filter_G,plain_N_G,plain_M_G,jsonl_selector_G,jsonl_selector_search,jsonl_table_G,pipe_open_G current=$(BIN)
 
+# Installs to $(PREFIX)/bin. `--locked` builds the dependency versions this
+# clone was parity-verified against; a resolver-picked newer set has not been
+# through the harness. Run `make parity` before installing.
 .PHONY: install
 install: ## Install rless into $(PREFIX)/bin (default ~/.cargo/bin)
 	cargo install --path . --locked --force --root $(PREFIX)

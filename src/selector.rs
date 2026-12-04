@@ -17,7 +17,7 @@
 //! `&.ms > 250ms || .status >= 500`, `&!.user.id`, `&.msg =~ "timeout|refused"`.
 //! Anything that does not parse as such an expression is a plain regex.
 
-use crate::simd::{FieldSpan, FieldType, StructuralClassifier};
+use crate::fields::{FieldSpan, FieldType, StructuralClassifier};
 use crate::sniffer::DetectedFormat;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,7 +137,7 @@ thread_local! {
 }
 
 impl Query {
-    /// Parses a raw search or filter prompt string into either a selector
+    /// Parses the text typed after `/`, `?` or `&` into either a selector
     /// expression or a plain (case-sensitive) regex.
     #[cfg(test)]
     pub fn parse(input: &str) -> Self {
@@ -147,12 +147,7 @@ impl Query {
     /// As `parse`; a regex (the fallback, or an `=~` operand) folds case
     /// when `case_insensitive`.
     pub fn parse_with_case(input: &str, case_insensitive: bool) -> Self {
-        let trimmed = input.trim();
-        let body = trimmed
-            .trim_start_matches('/')
-            .trim_start_matches('&')
-            .trim();
-        if let Some(expr) = parse_expression(body, case_insensitive) {
+        if let Some(expr) = parse_expression(input.trim(), case_insensitive) {
             return Query::Structured(expr);
         }
         Query::Regex(RegexQuery::with_case(input.to_string(), case_insensitive))
@@ -198,7 +193,7 @@ fn parse_expression(body: &str, case_insensitive: bool) -> Option<Expr> {
     let first = body.chars().next()?;
     // Only inputs that start like a selector are tried: a regex such as
     // `ERROR|WARN` must never be reinterpreted.
-    if !matches!(first, '.' | '@' | '!' | '(') && !body.starts_with("dur") {
+    if !matches!(first, '.' | '@' | '!' | '(') {
         return None;
     }
     let mut p = Parser {
@@ -304,7 +299,7 @@ impl Parser<'_> {
 }
 
 fn parse_atom_text(text: &str, case_insensitive: bool) -> Option<Expr> {
-    if !(text.starts_with('.') || text.starts_with('@') || text.starts_with("dur")) {
+    if !(text.starts_with('.') || text.starts_with('@')) {
         return None;
     }
     match find_operator(text) {
@@ -329,7 +324,7 @@ fn parse_atom_text(text: &str, case_insensitive: bool) -> Option<Expr> {
     }
 }
 
-/// `.user.id` / `@user.id` / `dur` → `user.id`; `None` unless every
+/// `.user.id` / `@user.id` → `user.id`; `None` unless every
 /// segment is a plain name (so a regex like `.*error` is not a path).
 fn normalize_path(raw: &str) -> Option<String> {
     let path = raw.trim_start_matches('.').trim_start_matches('@');
@@ -470,7 +465,7 @@ fn lookup(
     ctx: &Fields,
     f: &mut dyn FnMut(&[u8], &FieldSpan) -> bool,
 ) -> bool {
-    if matches!(ctx.format, DetectedFormat::Csv | DetectedFormat::Tsv) {
+    if ctx.format.has_header_line() {
         return match ctx.columns.iter().position(|c| c == path) {
             Some(i) => spans.get(i).is_some_and(|span| f(line, span)),
             None => false,
@@ -601,12 +596,25 @@ mod tests {
     }
 
     #[test]
+    fn only_dot_or_at_paths_start_a_selector() {
+        // A word such as `during` is a regex even where a field `dur`
+        // exists: a selector path is written `.dur` (or `@dur`).
+        for src in ["during", "dur > 1s", "duration"] {
+            assert!(matches!(Query::parse(src), Query::Regex(_)), "{src}");
+        }
+        let line = r#"{"msg":"during startup","dur":"2s"}"#;
+        assert!(jl("during", line));
+        assert!(jl(".dur > 1s", line));
+        assert!(jl("@dur > 1s", line));
+    }
+
+    #[test]
     fn structured_queries_on_all_formats() {
-        let q = Query::parse("&.status >= 500");
+        let q = Query::parse(".status >= 500");
         assert!(q.matches_line(b"status=503 msg=x", DetectedFormat::Logfmt));
         assert!(!q.matches_line(b"status=200 msg=x", DetectedFormat::Logfmt));
         assert!(!q.matches_line(b"status=503", DetectedFormat::PlainText));
-        let s = Query::parse(r#"&.level != "INFO""#);
+        let s = Query::parse(r#".level != "INFO""#);
         assert!(s.matches_line(br#"{"level":"WARN"}"#, DetectedFormat::JsonLines));
         assert!(!s.matches_line(br#"{"level":"INFO"}"#, DetectedFormat::JsonLines));
         assert!(!s.matches_line(br#"{"other":"x"}"#, DetectedFormat::JsonLines));
@@ -614,7 +622,7 @@ mod tests {
 
     #[test]
     fn parses_numeric_predicate() {
-        let q = Query::parse("/.status >= 500");
+        let q = Query::parse(".status >= 500");
         assert!(matches!(q, Query::Structured(_)));
 
         let line = br#"{"status":500,"msg":"Internal Server Error"}"#;
@@ -626,7 +634,7 @@ mod tests {
 
     #[test]
     fn parses_string_equality() {
-        let q = Query::parse("&.level == \"ERROR\"");
+        let q = Query::parse(".level == \"ERROR\"");
         let line = br#"{"level":"ERROR","msg":"failed to connect"}"#;
         assert!(q.matches_line(line, DetectedFormat::JsonLines));
 
@@ -636,7 +644,7 @@ mod tests {
 
     #[test]
     fn parses_duration_literals() {
-        let q = Query::parse("&.latency_ms > 250ms");
+        let q = Query::parse(".latency_ms > 250ms");
         let line_fast = br#"{"latency_ms":50,"service":"auth"}"#;
         let line_slow = br#"{"latency_ms":320,"service":"auth"}"#;
 
@@ -646,7 +654,7 @@ mod tests {
 
     #[test]
     fn parses_string_with_embedded_operators() {
-        let q = Query::parse(r#"&.msg == "retry >= 3""#);
+        let q = Query::parse(r#".msg == "retry >= 3""#);
         assert!(matches!(q, Query::Structured(_)));
 
         let line_match = br#"{"msg":"retry >= 3","attempt":3}"#;

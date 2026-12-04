@@ -3,14 +3,16 @@ mod bench;
 mod buffer;
 mod cli;
 mod command;
+mod fields;
 mod input;
 mod projection;
 mod prompt;
 mod screen;
 mod search;
 mod selector;
-mod simd;
 mod sniffer;
+#[cfg(test)]
+mod test_util;
 mod view;
 
 use std::io::{IsTerminal, Write, stdout};

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON3="$(command -v python3)"
+PYTHON3="$(command -v python3 || true)"
 
 if [ -z "$PYTHON3" ]; then
   echo "error: python3 not found in PATH" >&2

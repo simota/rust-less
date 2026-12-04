@@ -1,5 +1,7 @@
-//! Pure rendering: turns a window of `buffer` lines plus `Options` into a
-//! grid of display rows, each row a sequence of styled spans.
+//! The less-compatible text view: turns a window of `buffer` lines and
+//! `RenderOpts` into a grid of display rows, each row a sequence of styled
+//! spans. Writes nothing to the terminal; reading `buffer` as far as the
+//! window needs is its only side effect.
 //!
 //! Owns: tab expansion (8-column stops), caret-notation / hex-fallback
 //! control-char display, `-S` chop-with-`>`-marker, default wrap (no
@@ -18,15 +20,34 @@ pub struct Span {
 
 pub type DisplayRow = Vec<Span>;
 
+/// Display columns the `-N` line number takes at the start of every row:
+/// the number right-aligned in 7 columns, then a space.
+pub const LINE_NUMBER_WIDTH: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct RenderOpts {
+    /// Terminal width in display columns.
     pub width: usize,
+    /// `-N`: every row starts with its line's number.
     pub line_numbers: bool,
     pub chop: bool,
     pub raw_ansi: bool,
     /// Display columns skipped at the start of every line (horizontal
     /// scroll). Only applies with `chop`: a wrapped line has nothing hidden.
     pub hscroll: usize,
+}
+
+impl RenderOpts {
+    /// Display columns left for a line's text once the `-N` number is
+    /// drawn (at least 1).
+    pub fn text_width(&self) -> usize {
+        let number = if self.line_numbers {
+            LINE_NUMBER_WIDTH
+        } else {
+            0
+        };
+        self.width.saturating_sub(number).max(1)
+    }
 }
 
 /// One content-producing unit inside a display row, before spans are
@@ -245,8 +266,7 @@ fn render_logical_line(
     opts: &RenderOpts,
     max_rows: usize,
 ) -> Vec<DisplayRow> {
-    let number_prefix_width = if opts.line_numbers { 8 } else { 0 };
-    let content_width = opts.width.saturating_sub(number_prefix_width).max(1);
+    let content_width = opts.text_width();
     let prefix = RowPrefix::new(line_no, opts);
 
     let mut rows: Vec<DisplayRow> = Vec::new();
@@ -364,7 +384,9 @@ impl RowPrefix {
     fn new(line_no: usize, opts: &RenderOpts) -> Self {
         RowPrefix {
             reset: opts.raw_ansi,
-            number: opts.line_numbers.then(|| format!("{:>7} ", line_no)),
+            number: opts
+                .line_numbers
+                .then(|| format!("{:>w$} ", line_no, w = LINE_NUMBER_WIDTH - 1)),
         }
     }
 }
@@ -680,6 +702,7 @@ pub fn render_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::temp_file;
 
     fn opts(width: usize) -> RenderOpts {
         RenderOpts {
@@ -1082,27 +1105,6 @@ mod tests {
         assert!(!win.at_eof);
         assert!(win.rows.iter().all(|r| text_only(r) == "y".repeat(80)));
         let _ = std::fs::remove_file(path);
-    }
-
-    fn temp_file(contents: &str) -> std::path::PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rust-less-screen-test-{}-{}.txt",
-            std::process::id(),
-            rand_suffix()
-        ));
-        std::fs::write(&path, contents).unwrap();
-        path
-    }
-    fn rand_suffix() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Regression test for a bug caught during self-review: a window that

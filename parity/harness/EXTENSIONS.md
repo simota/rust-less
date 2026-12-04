@@ -1,4 +1,8 @@
-# Runner extensions beyond CONTRACT.md (proposal, hub review requested)
+# Runner extensions beyond CONTRACT.md
+
+Status: all 11 points below were approved as written (`.agents/nexus.md`,
+DEC-6); point 6 (scenario-wide attrs comparison) is recorded there as a
+false-positive risk. They were drafted as a proposal for that review.
 
 CONTRACT.md's scenario schema and runner IF are followed as written. The
 points below are additive interpretations needed to cover cases the base

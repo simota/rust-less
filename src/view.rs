@@ -329,13 +329,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn buffer_with(contents: &str) -> (Buffer, PathBuf) {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rust-less-view-test-{}-{}.txt",
-            std::process::id(),
-            contents.len() ^ (contents.as_ptr() as usize)
-        ));
-        std::fs::write(&path, contents).unwrap();
+        let path = crate::test_util::temp_file(contents);
         (Buffer::with_sizes(Source::File(path.clone()), 16, 32), path)
     }
 

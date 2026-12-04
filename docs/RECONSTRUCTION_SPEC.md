@@ -1,7 +1,8 @@
 # rust-less Reconstruction Spec
 
 Phase 2-3 deliverable. Target: clean-room, behavior-parity Rust reimplementation of the
-core-pager subset of GNU less 668, verified against `parity/baseline/` (39 scenarios,
+core-pager subset of GNU less 668, verified against `parity/baseline/` (39 scenarios when this
+spec was written; the baseline now holds 40, see `docs/FIDELITY_REPORT.md`,
 `/usr/bin/less` on Darwin 25.5.0, tmux 3.7b, 80x24 pane, `env -u LESS -u LESSOPEN -u LESSCLOSE
 LESSHISTFILE=- LANG=C.UTF-8`). The baseline capture is the sole oracle: no `less` source was
 read to produce this document (Rights Record, `.agents/nexus.md`). Every behavioral claim below

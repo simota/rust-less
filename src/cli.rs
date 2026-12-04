@@ -1,4 +1,11 @@
-//! Pure argv → `Options` mapping (clap). No behavior logic.
+//! Command line and `LESS` → `Options` (clap), and the key list shown by
+//! `--help` and the in-pager help page.
+//!
+//! Flags from `LESS` are placed before the command line's, and of two
+//! flags that set the same option (`-N`/`-n`, `-m`/`-M`, `-q`/`-Q`,
+//! `-i`/`-I`) the later one wins, so the command line overrides `LESS`
+//! (as in less). Repeating a flag is allowed: `LESS=FRX rless -FRX`, which
+//! is what git runs for `core.pager = rless -FRX`, must start.
 
 use clap::Parser;
 use std::path::PathBuf;
@@ -51,15 +58,20 @@ Structured input (JSON lines, CSV, TSV, logfmt; detected automatically):
     name = "rless",
     about = "A clean-room Rust reimplementation of the core-pager subset of GNU less 668, \
              with structured-log views",
-    after_help = KEYS_HELP
+    after_help = KEYS_HELP,
+    args_override_self = true
 )]
 struct Cli {
     /// Display a line number at the start of every line.
-    #[arg(short = 'N', long = "LINE-NUMBERS")]
+    #[arg(
+        short = 'N',
+        long = "LINE-NUMBERS",
+        overrides_with = "line_numbers_off"
+    )]
     line_numbers_on: bool,
 
     /// Suppress line numbers (default).
-    #[arg(short = 'n', long = "line-numbers")]
+    #[arg(short = 'n', long = "line-numbers", overrides_with = "line_numbers_on")]
     line_numbers_off: bool,
 
     /// Truncate long lines instead of wrapping.
@@ -71,27 +83,35 @@ struct Cli {
     raw_control_chars: bool,
 
     /// Medium (percent) prompt.
-    #[arg(short = 'm')]
+    #[arg(short = 'm', overrides_with = "long_prompt")]
     medium_prompt: bool,
 
     /// Long (byte/line-range/percent) prompt.
-    #[arg(short = 'M')]
+    #[arg(short = 'M', overrides_with = "medium_prompt")]
     long_prompt: bool,
 
     /// Silence the bell for EOF/BOF-scroll errors only.
-    #[arg(short = 'q', long = "quiet")]
+    #[arg(short = 'q', long = "quiet", overrides_with = "very_quiet")]
     quiet: bool,
 
     /// Silence the bell entirely.
-    #[arg(short = 'Q', long = "QUIET")]
+    #[arg(short = 'Q', long = "QUIET", overrides_with = "quiet")]
     very_quiet: bool,
 
     /// Searches and filters ignore case unless the pattern has an uppercase letter.
-    #[arg(short = 'i', long = "ignore-case")]
+    #[arg(
+        short = 'i',
+        long = "ignore-case",
+        overrides_with = "ignore_case_always"
+    )]
     ignore_case_smart: bool,
 
     /// Searches and filters always ignore case.
-    #[arg(short = 'I', long = "IGNORE-CASE")]
+    #[arg(
+        short = 'I',
+        long = "IGNORE-CASE",
+        overrides_with = "ignore_case_smart"
+    )]
     ignore_case_always: bool,
 
     /// Quit at once (printing the input) if it fits on one screen.
@@ -145,6 +165,9 @@ impl CaseMode {
     }
 }
 
+/// Settings from the command line and `LESS`. `App` owns its copy; the
+/// pager's `-N`, `-S`, `-i` and `-I` keys change `line_numbers`,
+/// `chop_long_lines` and `case` in it.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub line_numbers: bool,
@@ -182,10 +205,11 @@ impl Options {
 /// Single-letter flags rless understands, as they may appear in `LESS`.
 const ENV_FLAGS: &str = "NnSRmMqQiIFX";
 
-/// The flags of a `LESS` value rless supports, as one `-...` argument.
-/// Anything else (options rless lacks, option values such as `-x4`, long
-/// options) is skipped, so a `LESS` written for GNU less never makes rless
-/// refuse to start.
+/// The flags of a `LESS` value rless supports, as one `-...` argument
+/// (`parse` puts it before the command line's arguments). Anything else
+/// (options rless lacks, option values such as `-x4`, long options) is
+/// skipped, so a `LESS` written for GNU less never makes rless refuse to
+/// start.
 pub fn flags_from_less_env(value: &str) -> Option<String> {
     let mut flags = String::new();
     for token in value.split_whitespace() {
@@ -224,15 +248,20 @@ fn split_plus_commands(args: Vec<String>) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn parse() -> Options {
-    let mut args: Vec<String> = std::env::args().collect();
-    if let Some(flags) = std::env::var("LESS")
-        .ok()
-        .as_deref()
-        .and_then(flags_from_less_env)
-    {
+    let args: Vec<String> = std::env::args().collect();
+    match std::env::var("LESS") {
+        Ok(less) => parse_from(with_less_env(&less, args)),
+        Err(_) => parse_from(args),
+    }
+}
+
+/// `args` with the supported flags of `LESS` (value `less`) inserted
+/// before the command line's own arguments, so those override them.
+fn with_less_env(less: &str, mut args: Vec<String>) -> Vec<String> {
+    if let Some(flags) = flags_from_less_env(less) {
         args.insert(1.min(args.len()), flags);
     }
-    parse_from(args)
+    args
 }
 
 fn parse_from(args: Vec<String>) -> Options {
@@ -263,7 +292,8 @@ fn parse_from(args: Vec<String>) -> Options {
         initial_commands.insert(0, format!("/{p}"));
     }
     Options {
-        line_numbers: cli.line_numbers_on && !cli.line_numbers_off,
+        // With `overrides_with`, at most one flag of each pair is set.
+        line_numbers: cli.line_numbers_on,
         chop_long_lines: cli.chop_long_lines,
         raw_control_chars: cli.raw_control_chars,
         prompt_mode,
@@ -311,6 +341,37 @@ mod tests {
                 PathBuf::from("+literal")
             ]
         );
+    }
+
+    #[test]
+    fn the_later_of_two_flags_for_one_option_wins() {
+        let o = parse_from(argv("rless -N -n f"));
+        assert!(!o.line_numbers);
+        let o = parse_from(argv("rless -n -N f"));
+        assert!(o.line_numbers);
+        assert_eq!(
+            parse_from(argv("rless -M -m f")).prompt_mode,
+            PromptMode::Medium
+        );
+        assert_eq!(
+            parse_from(argv("rless -m -M f")).prompt_mode,
+            PromptMode::Long
+        );
+        assert_eq!(parse_from(argv("rless -Q -q f")).bell, BellMode::Quiet);
+        assert_eq!(parse_from(argv("rless -q -Q f")).bell, BellMode::VeryQuiet);
+        assert_eq!(parse_from(argv("rless -I -i f")).case, CaseMode::Smart);
+        assert_eq!(parse_from(argv("rless -i -I f")).case, CaseMode::Always);
+    }
+
+    #[test]
+    fn less_env_flags_come_first_and_may_repeat_command_line_flags() {
+        // What git runs for `core.pager = rless -FRX` (it sets LESS=FRX).
+        let o = parse_from(with_less_env("FRX", argv("rless -FRX f")));
+        assert!(o.quit_if_one_screen && o.raw_control_chars && o.no_init);
+        // The command line overrides LESS.
+        let o = parse_from(with_less_env("-N -I", argv("rless -n -i f")));
+        assert!(!o.line_numbers);
+        assert_eq!(o.case, CaseMode::Smart);
     }
 
     #[test]

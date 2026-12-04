@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 nontest() { # strip `#[cfg(test)] mod tests { ... }` (always the file tail here)
   awk '/^#\[cfg\(test\)\]$/{getline n; if (n ~ /^mod tests/) exit; print; print n; next} {print}' "$1"
 }
-echo "per-format scanner dispatch sites (scan_*_line calls outside simd.rs):"
+echo "per-format scanner dispatch sites (scan_*_line calls outside fields.rs, formerly simd.rs):"
 grep -c "StructuralClassifier::scan_" src/projection.rs src/selector.rs src/command.rs 2>/dev/null | awk -F: '{s+=$2; print "  "$0} END {print "  total="s}'
 echo "allow(dead_code) attributes:      $(grep -c 'allow(dead_code)' src/*.rs | awk -F: '{s+=$2} END {print s}')"
 echo "pub fields on App:                $(nontest src/command.rs | awk '/^pub struct App/,/^}/' | grep -c '^    pub ')"
