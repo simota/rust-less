@@ -423,15 +423,12 @@ impl Indexed {
     }
 
     fn line(&mut self, n: usize) -> Option<&[u8]> {
-        let end = *self.ends.get(n.checked_sub(1)?)?;
-        let start = if n == 1 { 0 } else { self.ends[n - 2] };
-        let content_end = if n == self.ends.len() && self.unterminated {
-            end
-        } else {
-            end - 1
-        };
+        if n == 0 || n > self.ends.len() {
+            return None;
+        }
+        let (start, end) = (self.line_start(n), self.content_end(n));
         let limit = self.last_end();
-        Some(self.cache.get(&self.file, start, content_end, limit))
+        Some(self.cache.get(&self.file, start, end, limit))
     }
 
     /// File offset at which line `n` starts.
@@ -565,7 +562,7 @@ impl Memory {
     fn read_lines(&mut self, up_to: usize, wait: Wait, hold_partial: bool) -> Result<bool, String> {
         while self.line_ends.len() < up_to {
             let prev_end = self.data.len();
-            let start = line_start(prev_end);
+            let start = aligned_after(prev_end);
             self.data.resize(start, 0);
             self.data.append(&mut self.partial);
             let outcome = match &mut self.reader {
@@ -615,14 +612,18 @@ impl Memory {
         Ok(false)
     }
 
-    fn line(&self, n: usize) -> Option<&[u8]> {
-        let end = *self.line_ends.get(n.checked_sub(1)?)?;
-        let start = if n == 1 {
+    /// Offset in `data` at which line `n` starts.
+    fn line_start(&self, n: usize) -> usize {
+        if n <= 1 {
             0
         } else {
-            line_start(self.line_ends[n - 2])
-        };
-        Some(&self.data[start..end])
+            aligned_after(self.line_ends[n - 2])
+        }
+    }
+
+    fn line(&self, n: usize) -> Option<&[u8]> {
+        let end = *self.line_ends.get(n.checked_sub(1)?)?;
+        Some(&self.data[self.line_start(n)..end])
     }
 
     fn hold_partial(&mut self) {
@@ -634,12 +635,7 @@ impl Memory {
         let before = if n >= 2 { self.byte_totals[n - 2] } else { 0 };
         if self.byte_totals[n - 1] - before == len {
             // No newline: the file's last line may still be growing.
-            let start = if n == 1 {
-                0
-            } else {
-                line_start(self.line_ends[n - 2])
-            };
-            self.partial = self.data.split_off(start);
+            self.partial = self.data.split_off(self.line_start(n));
             self.data
                 .truncate(if n == 1 { 0 } else { self.line_ends[n - 2] });
             self.line_ends.pop();
@@ -652,7 +648,7 @@ impl Memory {
             return;
         }
         // Show the unfinished line again, as a line without newline.
-        let start = line_start(self.data.len());
+        let start = aligned_after(self.data.len());
         self.data.resize(start, 0);
         self.data.append(&mut self.partial);
         let len = self.data.len() - start;
@@ -703,15 +699,9 @@ impl Buffer {
         }
     }
 
+    /// The file name as shown to the user; `None` for stdin.
     pub fn display_name(&self) -> Option<String> {
-        match &self.source {
-            Source::File(p) => Some(p.display().to_string()),
-            Source::Stdin => None,
-        }
-    }
-
-    pub fn is_stream(&self) -> bool {
-        matches!(self.source, Source::Stdin)
+        self.path().map(|p| p.display().to_string())
     }
 
     /// The file this buffer reads, if it reads one.
@@ -798,9 +788,11 @@ impl Buffer {
         Ok(self.lines_cached() > before)
     }
 
-    /// True for a pipe that may still deliver more lines.
+    /// True for standard input that may still deliver more lines (its
+    /// producer has not closed it). A named pipe given as a file argument
+    /// is read like a file: to its end, without this background polling.
     pub fn is_open_stream(&self) -> bool {
-        self.is_stream() && !self.eof && self.open_error.is_none()
+        matches!(self.source, Source::Stdin) && !self.eof && self.open_error.is_none()
     }
 
     fn read_lines(&mut self, up_to: usize, wait: Wait) -> Result<(), String> {
@@ -819,11 +811,11 @@ impl Buffer {
         Ok(())
     }
 
-    /// Reads the entire remaining input. Used only when a true-EOF-dependent
-    /// answer is required (absolute goto beyond a known line, `G` with no
-    /// count, or window-clamping near the tail) — see §3 item 3 of the spec.
-    /// On a pipe whose producer is idle, and in follow mode, "entire"
-    /// means what has arrived.
+    /// Reads the entire remaining input, for answers that need the true end
+    /// (`total_lines`, `total_bytes`, a sorted view); everything else reads
+    /// only as far as it looks (§3 item 3 of the spec). On a pipe whose
+    /// producer is idle, and in follow mode, "entire" means what has
+    /// arrived.
     pub fn ensure_full_read(&mut self) -> Result<(), String> {
         self.ensure_open()?;
         while !self.eof {
@@ -1086,9 +1078,10 @@ fn metadata_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// Offset at which the line following one that ends at `prev_end` starts.
+/// In-memory store: offset at which the line following one that ends at
+/// `prev_end` starts.
 #[inline]
-fn line_start(prev_end: usize) -> usize {
+fn aligned_after(prev_end: usize) -> usize {
     prev_end.next_multiple_of(LINE_ALIGN)
 }
 
@@ -1103,30 +1096,8 @@ fn describe_io_error(e: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::temp_file;
     use std::io::Write;
-
-    fn temp_file(contents: &[u8]) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rust-less-test-{}-{}.txt",
-            std::process::id(),
-            rand_suffix()
-        ));
-        let mut f = File::create(&path).unwrap();
-        f.write_all(contents).unwrap();
-        path
-    }
-
-    fn rand_suffix() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
 
     #[test]
     fn reads_lines_incrementally() {
@@ -1330,11 +1301,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_path_is_read_once_into_memory() {
-        let path = std::env::temp_dir().join(format!(
-            "rust-less-fifo-{}-{}",
-            std::process::id(),
-            rand_suffix()
-        ));
+        let path = crate::test_util::temp_path();
         let made = std::process::Command::new("mkfifo").arg(&path).status();
         if !made.is_ok_and(|s| s.success()) {
             return; // no mkfifo here

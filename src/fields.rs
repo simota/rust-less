@@ -1,7 +1,10 @@
-//! SIMD-accelerated and branchless structural classifier for structured log streams.
+//! Field scanning for structured lines: splits one JSON-lines, CSV, TSV
+//! or logfmt line into `FieldSpan`s (key and value byte ranges plus the
+//! value's type) without copying or allocating per field.
+//! `StructuralClassifier::scan_fields` picks the scanner for a format.
 //!
-//! Provides zero-allocation scanning of JSONL, CSV, TSV, and Logfmt lines into
-//! compact 16-byte `FieldSpan` descriptors with memory safety and ASan/Miri compliance.
+//! The scanners are tolerant, not validating: a malformed line yields the
+//! fields that could be found before the damage.
 
 use crate::sniffer::DetectedFormat;
 use unicode_width::UnicodeWidthStr;
@@ -17,7 +20,7 @@ pub enum FieldType {
     Array,
 }
 
-#[repr(C)]
+/// One field of a scanned line, as byte ranges into that line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FieldSpan {
     pub key_offset: u32,
@@ -25,7 +28,6 @@ pub struct FieldSpan {
     pub val_offset: u32,
     pub val_len: u16,
     pub val_type: FieldType,
-    pub depth: u8,
     /// Display width of the value. Only CSV/TSV scans fill it in (their
     /// columns are sized from it); JSON-lines and logfmt scans leave it 0,
     /// since every reader of those spans measures the value itself and
@@ -34,6 +36,8 @@ pub struct FieldSpan {
 }
 
 impl FieldSpan {
+    /// The field's key: a JSON key without its quotes, a logfmt key as
+    /// written, empty for a CSV/TSV cell (its name is its position).
     #[inline]
     pub fn key<'a>(&self, line: &'a [u8]) -> &'a [u8] {
         let start = self.key_offset as usize;
@@ -45,6 +49,7 @@ impl FieldSpan {
         }
     }
 
+    /// The value as written (a JSON or quoted string keeps its quotes).
     #[inline]
     pub fn value<'a>(&self, line: &'a [u8]) -> &'a [u8] {
         let start = self.val_offset as usize;
@@ -77,13 +82,15 @@ impl StructuralClassifier {
     /// Classifies a JSON line into a sequence of FieldSpan descriptors.
     pub fn scan_json_line(line: &[u8], out_spans: &mut Vec<FieldSpan>) {
         out_spans.clear();
-        let trimmed = trim_whitespace_offsets(line);
-        if trimmed.2.len() < 2 || trimmed.2[0] != b'{' || trimmed.2[trimmed.2.len() - 1] != b'}' {
+        let leading_ws = line.len() - line.trim_ascii_start().len();
+        let Some(slice) = line
+            .trim_ascii()
+            .strip_prefix(b"{")
+            .and_then(|s| s.strip_suffix(b"}"))
+        else {
             return;
-        }
-
-        let slice = &trimmed.2[1..trimmed.2.len() - 1];
-        let base_offset = trimmed.0 as u32 + 1;
+        };
+        let base_offset = leading_ws as u32 + 1;
         let mut idx = 0;
         let len = slice.len();
 
@@ -139,41 +146,11 @@ impl StructuralClassifier {
                 val_end = idx;
             } else if slice[idx] == b'{' {
                 val_type = FieldType::Object;
-                let mut depth = 1;
-                idx += 1;
-                let mut in_str = false;
-                while idx < len && depth > 0 {
-                    let b = slice[idx];
-                    if b == b'"' && (idx == 0 || slice[idx - 1] != b'\\') {
-                        in_str = !in_str;
-                    } else if !in_str {
-                        if b == b'{' {
-                            depth += 1;
-                        } else if b == b'}' {
-                            depth -= 1;
-                        }
-                    }
-                    idx += 1;
-                }
+                idx = skip_nested(slice, idx, b'{', b'}');
                 val_end = idx;
             } else if slice[idx] == b'[' {
                 val_type = FieldType::Array;
-                let mut depth = 1;
-                idx += 1;
-                let mut in_str = false;
-                while idx < len && depth > 0 {
-                    let b = slice[idx];
-                    if b == b'"' && (idx == 0 || slice[idx - 1] != b'\\') {
-                        in_str = !in_str;
-                    } else if !in_str {
-                        if b == b'[' {
-                            depth += 1;
-                        } else if b == b']' {
-                            depth -= 1;
-                        }
-                    }
-                    idx += 1;
-                }
+                idx = skip_nested(slice, idx, b'[', b']');
                 val_end = idx;
             } else {
                 // Primitive: number, boolean, null
@@ -201,7 +178,6 @@ impl StructuralClassifier {
                 val_offset: base_offset + val_start as u32,
                 val_len: (val_end - val_start) as u16,
                 val_type,
-                depth: 0,
                 display_width: 0, // not read for JSON lines (see the field)
             });
 
@@ -248,19 +224,12 @@ impl StructuralClassifier {
                 }
                 val_end = idx;
                 let val_bytes = &line[start..val_end];
-                if val_bytes == b"true" || val_bytes == b"false" {
-                    val_type = FieldType::Boolean;
-                } else if val_bytes == b"null" || val_bytes.is_empty() {
-                    val_type = FieldType::Null;
-                } else if !val_bytes.is_empty()
-                    && val_bytes
-                        .iter()
-                        .all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'-')
-                {
-                    val_type = FieldType::Number;
+                // An empty cell is a missing value.
+                val_type = if val_bytes.is_empty() {
+                    FieldType::Null
                 } else {
-                    val_type = FieldType::String;
-                }
+                    bare_value_type(val_bytes)
+                };
             }
 
             let width = value_display_width(&line[start..val_end]);
@@ -271,7 +240,6 @@ impl StructuralClassifier {
                 val_offset: start as u32,
                 val_len: (val_end - start) as u16,
                 val_type,
-                depth: 0,
                 display_width: width,
             });
 
@@ -285,7 +253,6 @@ impl StructuralClassifier {
                         val_offset: idx as u32,
                         val_len: 0,
                         val_type: FieldType::Null,
-                        depth: 0,
                         display_width: 0,
                     });
                     break;
@@ -321,7 +288,7 @@ impl StructuralClassifier {
             idx += 1; // skip '='
 
             let val_start = idx;
-            let mut val_type = FieldType::String;
+            let val_type;
             let val_end;
 
             if idx < len && line[idx] == b'"' {
@@ -333,23 +300,13 @@ impl StructuralClassifier {
                     idx += 1;
                 }
                 val_end = idx;
+                val_type = FieldType::String;
             } else {
                 while idx < len && !line[idx].is_ascii_whitespace() {
                     idx += 1;
                 }
                 val_end = idx;
-                let val_bytes = &line[val_start..val_end];
-                if val_bytes == b"true" || val_bytes == b"false" {
-                    val_type = FieldType::Boolean;
-                } else if val_bytes == b"null" {
-                    val_type = FieldType::Null;
-                } else if !val_bytes.is_empty()
-                    && val_bytes
-                        .iter()
-                        .all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'-')
-                {
-                    val_type = FieldType::Number;
-                }
+                val_type = bare_value_type(&line[val_start..val_end]);
             }
 
             out_spans.push(FieldSpan {
@@ -358,7 +315,6 @@ impl StructuralClassifier {
                 val_offset: val_start as u32,
                 val_len: (val_end - val_start) as u16,
                 val_type,
-                depth: 0,
                 display_width: 0, // not read for logfmt (see the field)
             });
         }
@@ -381,16 +337,44 @@ fn value_display_width(bytes: &[u8]) -> u16 {
     }
 }
 
-fn trim_whitespace_offsets(bytes: &[u8]) -> (usize, usize, &[u8]) {
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
+/// The type of an unquoted CSV/TSV cell or logfmt value: `true`/`false`,
+/// `null`, a number (digits, `.` and `-` only), else a string.
+fn bare_value_type(bytes: &[u8]) -> FieldType {
+    match bytes {
+        b"true" | b"false" => FieldType::Boolean,
+        b"null" => FieldType::Null,
+        _ if !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'-') =>
+        {
+            FieldType::Number
+        }
+        _ => FieldType::String,
     }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
+}
+
+/// Index just past the JSON object or array that opens at `slice[start]`
+/// (`open`), skipping brackets inside strings; the end of `slice` when it
+/// is not closed.
+fn skip_nested(slice: &[u8], start: usize, open: u8, close: u8) -> usize {
+    let mut depth = 1;
+    let mut idx = start + 1;
+    let mut in_str = false;
+    while idx < slice.len() && depth > 0 {
+        let b = slice[idx];
+        if b == b'"' && slice[idx - 1] != b'\\' {
+            in_str = !in_str;
+        } else if !in_str {
+            if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+            }
+        }
+        idx += 1;
     }
-    (start, end, &bytes[start..end])
+    idx
 }
 
 #[cfg(test)]

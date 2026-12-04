@@ -23,7 +23,9 @@ git config --global core.pager 'rless -FRX'   # rless as git's pager
 ```
 
 When stdout is not a terminal, rless copies its input through like `cat`.
-Flags it understands are also taken from `$LESS` (others are ignored).
+Flags it understands are also taken from `$LESS` (others are ignored); the
+command line overrides them, and of two flags for one setting (`-N`/`-n`,
+`-m`/`-M`, `-q`/`-Q`, `-i`/`-I`) the later wins.
 
 ## Narrowing a log down
 

@@ -264,7 +264,7 @@ fn bench_structured_search() {
     run("structured_search_200k", 5, || {
         app.bench_apply(Action::GotoLine(Some(1)));
         app.bench_apply(Action::SearchInput(
-            "/.level == \"NOPE\"".to_string(),
+            ".level == \"NOPE\"".to_string(),
             Direction::Forward,
             1,
         ));

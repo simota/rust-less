@@ -12,7 +12,7 @@
 //! captured evidence than a general parser for syntax no other format
 //! string in scope exercises.
 
-pub use crate::cli::PromptMode as Mode;
+use crate::cli::PromptMode;
 use unicode_width::UnicodeWidthChar;
 
 pub struct PromptContext<'a> {
@@ -41,7 +41,7 @@ pub struct PromptContext<'a> {
 /// carries zero attrs; every other row shown here does).
 pub fn render(
     pending: Option<&str>,
-    mode: Mode,
+    mode: PromptMode,
     ctx: &PromptContext,
     width: usize,
 ) -> (String, bool) {
@@ -58,44 +58,35 @@ pub fn render(
     (truncate_left(&text, width), highlighted)
 }
 
-fn build_segments(mode: Mode, ctx: &PromptContext) -> Vec<String> {
+fn build_segments(mode: PromptMode, ctx: &PromptContext) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(tag) = ctx.view_tag {
         parts.push(tag.to_string());
     }
     match mode {
-        Mode::Short => {
+        PromptMode::Short => {
             if ctx.show_filename {
-                if let Some(f) = ctx.filename {
-                    parts.push(f.to_string());
-                }
-                if ctx.file_count > 1 {
-                    parts.push(format!("(file {} of {})", ctx.file_index, ctx.file_count));
-                }
+                push_filename(&mut parts, ctx);
+                push_file_of(&mut parts, ctx);
             }
-            push_eof_or_nothing(&mut parts, ctx);
+            push_eof(&mut parts, ctx);
         }
-        Mode::Medium => {
+        PromptMode::Medium => {
             if ctx.show_filename {
-                if let Some(f) = ctx.filename {
-                    parts.push(f.to_string());
-                }
-                if ctx.file_count > 1 {
-                    parts.push(format!("(file {} of {})", ctx.file_index, ctx.file_count));
-                }
+                push_filename(&mut parts, ctx);
+                push_file_of(&mut parts, ctx);
             }
             if ctx.at_eof {
-                push_eof_or_nothing(&mut parts, ctx);
+                push_eof(&mut parts, ctx);
             } else {
                 parts.push(percent_or_byte(ctx));
             }
         }
-        Mode::Long => {
-            if let Some(f) = ctx.filename {
-                parts.push(f.to_string());
-            }
-            if ctx.show_filename && ctx.file_count > 1 {
-                parts.push(format!("(file {} of {})", ctx.file_index, ctx.file_count));
+        PromptMode::Long => {
+            // The name on every prompt, `(file N of M)` only on the first.
+            push_filename(&mut parts, ctx);
+            if ctx.show_filename {
+                push_file_of(&mut parts, ctx);
             }
             if let Some(total) = ctx.total_lines {
                 parts.push(format!(
@@ -104,20 +95,32 @@ fn build_segments(mode: Mode, ctx: &PromptContext) -> Vec<String> {
                 ));
             }
             if ctx.at_eof {
-                parts.push("(END)".to_string());
-                if let Some(next) = ctx.next_filename {
-                    parts.push(format!("- Next: {}", next));
-                }
-            } else {
-                parts.push(percent_only(ctx));
+                push_eof(&mut parts, ctx);
+            } else if let Some(p) = percent_of(ctx) {
+                // `?pB%pB\%..`: the long format has no byte fallback.
+                parts.push(format!("{p}%"));
             }
         }
     }
     parts
 }
 
-/// `?e(END) ?x- Next\: %x.` — used identically by short and medium modes.
-fn push_eof_or_nothing(parts: &mut Vec<String>, ctx: &PromptContext) {
+fn push_filename(parts: &mut Vec<String>, ctx: &PromptContext) {
+    if let Some(f) = ctx.filename {
+        parts.push(f.to_string());
+    }
+}
+
+/// `(file N of M)`, only when there is more than one file.
+fn push_file_of(parts: &mut Vec<String>, ctx: &PromptContext) {
+    if ctx.file_count > 1 {
+        parts.push(format!("(file {} of {})", ctx.file_index, ctx.file_count));
+    }
+}
+
+/// `?e(END) ?x- Next\: %x.`: at the end of the file, `(END)` and the next
+/// file's name. The same in every mode.
+fn push_eof(parts: &mut Vec<String>, ctx: &PromptContext) {
     if ctx.at_eof {
         parts.push("(END)".to_string());
         if let Some(next) = ctx.next_filename {
@@ -145,15 +148,6 @@ fn percent_or_byte(ctx: &PromptContext) -> String {
             Some(total) => format!("byte {}/{}", ctx.byte_offset, total),
             None => format!("byte {}", ctx.byte_offset),
         },
-    }
-}
-
-/// `?pB%pB\%..` (long): same percent rule, no byte fallback observed in the
-/// long format string's trailing branch (untested edge, kept minimal).
-fn percent_only(ctx: &PromptContext) -> String {
-    match percent_of(ctx) {
-        Some(p) => format!("{}%", p),
-        None => String::new(),
     }
 }
 
@@ -204,7 +198,7 @@ mod tests {
     fn plain_colon_prompt_has_zero_attrs_and_bare_colon_text() {
         let mut ctx = base_ctx();
         ctx.show_filename = false;
-        let (text, highlighted) = render(None, Mode::Short, &ctx, 80);
+        let (text, highlighted) = render(None, PromptMode::Short, &ctx, 80);
         assert_eq!(text, ":");
         assert!(!highlighted);
     }
@@ -212,7 +206,7 @@ mod tests {
     #[test]
     fn first_prompt_shows_filename_highlighted() {
         let ctx = base_ctx();
-        let (text, highlighted) = render(None, Mode::Short, &ctx, 80);
+        let (text, highlighted) = render(None, PromptMode::Short, &ctx, 80);
         assert_eq!(text, "parity/fixtures/lines200.txt");
         assert!(highlighted);
     }
@@ -224,7 +218,7 @@ mod tests {
         ctx.at_eof = true;
         ctx.top_line = 178;
         ctx.bottom_line = 200;
-        let (text, _) = render(None, Mode::Short, &ctx, 80);
+        let (text, _) = render(None, PromptMode::Short, &ctx, 80);
         assert_eq!(text, "(END)");
     }
 
@@ -235,7 +229,7 @@ mod tests {
         ctx.file_count = 3;
         ctx.at_eof = true;
         ctx.next_filename = Some("parity/fixtures/multi-2.txt");
-        let (text, _) = render(None, Mode::Short, &ctx, 200);
+        let (text, _) = render(None, PromptMode::Short, &ctx, 200);
         assert_eq!(
             text,
             "parity/fixtures/multi-1.txt (file 1 of 3) (END) - Next: parity/fixtures/multi-2.txt"
@@ -245,14 +239,14 @@ mod tests {
     #[test]
     fn medium_prompt_percent_matches_capture_evidence() {
         let ctx = base_ctx();
-        let (text, _) = render(None, Mode::Medium, &ctx, 80);
+        let (text, _) = render(None, PromptMode::Medium, &ctx, 80);
         assert_eq!(text, "parity/fixtures/lines200.txt 11%");
 
         let mut mid = base_ctx();
         mid.show_filename = false;
         mid.top_line = 50;
         mid.bottom_line = 72;
-        let (text2, _) = render(None, Mode::Medium, &mid, 80);
+        let (text2, _) = render(None, PromptMode::Medium, &mid, 80);
         assert_eq!(text2, "36%");
 
         let mut eof = base_ctx();
@@ -260,7 +254,7 @@ mod tests {
         eof.at_eof = true;
         eof.top_line = 178;
         eof.bottom_line = 200;
-        let (text3, _) = render(None, Mode::Medium, &eof, 80);
+        let (text3, _) = render(None, PromptMode::Medium, &eof, 80);
         assert_eq!(text3, "(END)");
     }
 
@@ -270,14 +264,14 @@ mod tests {
         eof.top_line = 178;
         eof.bottom_line = 200;
         eof.at_eof = true;
-        let (text, _) = render(None, Mode::Long, &eof, 80);
+        let (text, _) = render(None, PromptMode::Long, &eof, 80);
         assert_eq!(text, "parity/fixtures/lines200.txt lines 178-200/200 (END)");
 
         let mut mid = base_ctx();
         mid.show_filename = false;
         mid.top_line = 50;
         mid.bottom_line = 72;
-        let (text2, _) = render(None, Mode::Long, &mid, 80);
+        let (text2, _) = render(None, PromptMode::Long, &mid, 80);
         assert_eq!(text2, "parity/fixtures/lines200.txt lines 50-72/200 36%");
     }
 
@@ -286,7 +280,7 @@ mod tests {
         let ctx = base_ctx();
         let (text, highlighted) = render(
             Some("Cannot seek to line number 9999  (press RETURN)"),
-            Mode::Long,
+            PromptMode::Long,
             &ctx,
             80,
         );
@@ -301,7 +295,7 @@ mod tests {
         ctx.file_count = 3;
         ctx.at_eof = true;
         ctx.next_filename = Some("parity/fixtures/multi-2.txt");
-        let (text, _) = render(None, Mode::Short, &ctx, 80);
+        let (text, _) = render(None, PromptMode::Short, &ctx, 80);
         assert_eq!(text.chars().count(), 80);
         assert_eq!(
             text,
@@ -326,7 +320,7 @@ mod tests {
         ctx.file_count = 3;
         ctx.file_index = 3;
         ctx.at_eof = true;
-        let (text, _) = render(None, Mode::Short, &ctx, 80);
+        let (text, _) = render(None, PromptMode::Short, &ctx, 80);
         assert_eq!(text, "parity/fixtures/multi-3.txt (file 3 of 3) (END)");
     }
 }

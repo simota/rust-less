@@ -1,7 +1,8 @@
 //! Decodes crossterm key events into a logical `Action`, accumulating a
-//! numeric prefix (digits typed before a command char) and the small
-//! multi-key sequences (`:n`, `:p`, `:q`, `:Q`, `ZZ`, `/pattern<Enter>`,
-//! `?pattern<Enter>`, `ESC-v`/`ESC-<`/`ESC->`) less itself supports.
+//! numeric prefix (digits typed before a command char) and the multi-key
+//! sequences: `:` commands, `ZZ`, `ESC-` commands, `m`/`'` marks, `-`
+//! options, the `/` `?` `&` `:w` `:e` text prompts, and column mode (`x`).
+//! `cli::KEYS_HELP` is the user-facing list of keys.
 //!
 //! Arrow/PageUp/PageDown map directly onto the same `Action`s as
 //! j/k/b/f (§2 `nav-arrow-pgup-pgdn-bindings`) — a declared divergence from
@@ -38,7 +39,8 @@ pub enum Action {
     ToggleExpand,
     ToggleStickyHeader,
     ToggleFormat,
-    ToggleColumnMode,
+    /// `x`: column mode starts (it ends inside the decoder: `q`, `x`, Esc).
+    EnterColumnMode,
     PrevColumn,
     NextColumn,
     PinColumn,
@@ -196,6 +198,13 @@ impl Decoder {
         if n == 0 { None } else { Some(n) }
     }
 
+    /// `j`/`k` and their aliases: `ScrollLines` by the count (default 1),
+    /// forward or backward. A count beyond `i64` is the largest one.
+    fn scroll_lines(&mut self, forward: bool) -> Action {
+        let n = i64::try_from(self.take_count()).unwrap_or(i64::MAX);
+        Action::ScrollLines(if forward { n } else { -n })
+    }
+
     pub fn feed(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Decoded {
         let ctrl = modifiers.contains(KeyModifiers::CONTROL);
 
@@ -325,8 +334,8 @@ impl Decoder {
 
         if ctrl && let KeyCode::Char(c) = code {
             let action = match c {
-                'n' | 'e' | 'j' => Some(Action::ScrollLines(self.take_count() as i64)),
-                'y' | 'p' | 'k' => Some(Action::ScrollLines(-(self.take_count() as i64))),
+                'n' | 'e' | 'j' => Some(self.scroll_lines(true)),
+                'y' | 'p' | 'k' => Some(self.scroll_lines(false)),
                 'v' | 'f' => Some(Action::ScrollWindow(self.take_optional_count(), true)),
                 'b' => Some(Action::ScrollWindow(self.take_optional_count(), false)),
                 'd' => Some(Action::ScrollHalfWindow(self.take_optional_count(), true)),
@@ -348,14 +357,10 @@ impl Decoder {
         }
 
         let result = match code {
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => {
-                Some(Action::ScrollLines(self.take_count() as i64))
+            KeyCode::Char('j') | KeyCode::Char('e') | KeyCode::Down | KeyCode::Enter => {
+                Some(self.scroll_lines(true))
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                Some(Action::ScrollLines(-(self.take_count() as i64)))
-            }
-            KeyCode::Char('e') => Some(Action::ScrollLines(self.take_count() as i64)),
-            KeyCode::Char('y') => Some(Action::ScrollLines(-(self.take_count() as i64))),
+            KeyCode::Char('k') | KeyCode::Char('y') | KeyCode::Up => Some(self.scroll_lines(false)),
             KeyCode::Char(' ') | KeyCode::PageDown | KeyCode::Char('f') => {
                 Some(Action::ScrollWindow(self.take_optional_count(), true))
             }
@@ -378,7 +383,7 @@ impl Decoder {
             KeyCode::Char('H') => Some(Action::ToggleStickyHeader),
             KeyCode::Char('x') => {
                 self.mode = Mode::Column;
-                Some(Action::ToggleColumnMode)
+                Some(Action::EnterColumnMode)
             }
             KeyCode::Char('F') => {
                 self.prefix.clear();
@@ -472,7 +477,7 @@ enum LineEdit {
     Cancel,
 }
 
-/// Shared line editing for the `/`, `?` and `&` prompts: Enter submits,
+/// Shared line editing for the text prompts (`/`, `?`, `&`, `:w`, `:e`): Enter submits,
 /// Esc cancels, Backspace deletes, characters append, other keys are
 /// ignored.
 fn edit_line(buf: &mut String, code: KeyCode) -> LineEdit {
@@ -556,6 +561,20 @@ mod tests {
         assert_eq!(
             d.feed(c, m),
             Decoded::Action(Action::GotoLine(Some(999999999999)))
+        );
+    }
+
+    #[test]
+    fn a_line_count_beyond_i64_keeps_its_direction() {
+        let mut d = Decoder::new();
+        feed_all(&mut d, "9999999999999999999");
+        let (c, m) = key('j');
+        assert_eq!(d.feed(c, m), Decoded::Action(Action::ScrollLines(i64::MAX)));
+        feed_all(&mut d, "9999999999999999999");
+        let (c, m) = key('k');
+        assert_eq!(
+            d.feed(c, m),
+            Decoded::Action(Action::ScrollLines(-i64::MAX))
         );
     }
 
@@ -655,7 +674,7 @@ mod tests {
     fn column_mode_emits_column_actions_until_q() {
         let mut d = Decoder::new();
         let (c, m) = key('x');
-        assert_eq!(d.feed(c, m), Decoded::Action(Action::ToggleColumnMode));
+        assert_eq!(d.feed(c, m), Decoded::Action(Action::EnterColumnMode));
         assert!(d.in_column_mode());
         assert_eq!(d.preview(), None, "command draws the column status");
         assert_eq!(

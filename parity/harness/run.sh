@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runner IF per CONTRACT.md: run.sh <binary> <scenarios-dir|scenario.json> <outdir>
 #
-# Drives tmux directly (dedicated socket "$TMPDIR/rust-less-parity.sock") -
-# MUST be run outside the agent sandbox (Unix-socket restricted there). This
-# is a thin wrapper; all interpretation logic lives in run.py.
+# Drives tmux directly (dedicated socket "$TMPDIR/rust-less-parity.sock"), so
+# it must run where creating a Unix socket is allowed (some agent sandboxes
+# forbid it). This is a thin wrapper; all interpretation logic lives in run.py.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

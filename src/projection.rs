@@ -10,7 +10,7 @@
 //! survives, the same choice `-R` makes for the core view.
 
 use crate::buffer::Buffer;
-use crate::simd::{FieldSpan, FieldType, StructuralClassifier};
+use crate::fields::{FieldSpan, FieldType, StructuralClassifier};
 use crate::sniffer::DetectedFormat;
 use crate::view::ViewIndex;
 use std::borrow::Cow;
@@ -25,60 +25,57 @@ pub struct ColumnInfo {
     pub hidden: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct ViewportSpanPool {
-    pub spans: Vec<FieldSpan>,
-}
-
-impl ViewportSpanPool {
-    pub fn new() -> Self {
-        Self {
-            spans: Vec::with_capacity(256),
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.spans.clear();
-    }
-}
-
 /// A window of projected rows, ready to paint. Rows are already escaped
 /// and clipped to the terminal width.
 pub struct ProjectedWindow {
     /// Sticky header row (column names in display order), if shown.
     pub header: Option<String>,
     pub rows: Vec<String>,
-    /// Buffer line that the last displayed row belongs to.
-    pub bottom_line: usize,
+    /// Buffer line that the last displayed row belongs to; `None` when
+    /// the window shows no row.
+    pub bottom_line: Option<usize>,
     /// True when nothing follows the last displayed row.
     pub at_eof: bool,
 }
 
+/// How `ProjectionEngine::render_window` lays a window out. The caller
+/// owns this state (it also applies to the plain text view); the engine
+/// only reads it.
+pub struct Layout<'a> {
+    /// Terminal width in display columns.
+    pub width: usize,
+    /// Table view (`c`): a line is drawn as cells under the columns.
+    pub tabular: bool,
+    /// Display columns scrolled off to the left (horizontal scroll).
+    pub hscroll: usize,
+    /// The column the view is sorted by and whether descending, marked
+    /// with an arrow in the sticky header.
+    pub sorted_by: Option<(&'a str, bool)>,
+}
+
+/// The structured view of one file: its format, the columns derived from
+/// it (with their pin / hide state) and which lines are expanded.
 pub struct ProjectionEngine {
     pub format: DetectedFormat,
     pub columns: Vec<ColumnInfo>,
+    /// Buffer lines shown as an expanded JSON tree (`z`).
     pub expanded_lines: HashSet<usize>,
     pub sticky_header: bool,
-    /// Display columns scrolled off to the left (horizontal scroll).
-    pub hscroll: usize,
-    /// (column, descending) the view is sorted by: marked in the header.
-    pub sorted_by: Option<(String, bool)>,
     /// `-R`: keep ESC (ANSI colour) in projected text instead of escaping it.
-    pub raw_ansi: bool,
-    span_pool: ViewportSpanPool,
+    raw_ansi: bool,
+    /// Scratch space for the fields of the line being projected.
+    spans: Vec<FieldSpan>,
 }
 
 impl ProjectionEngine {
-    pub fn new(format: DetectedFormat) -> Self {
+    pub fn new(format: DetectedFormat, raw_ansi: bool) -> Self {
         Self {
             format,
             columns: Vec::new(),
             expanded_lines: HashSet::new(),
             sticky_header: false,
-            hscroll: 0,
-            sorted_by: None,
-            raw_ansi: false,
-            span_pool: ViewportSpanPool::new(),
+            raw_ansi,
+            spans: Vec::new(),
         }
     }
 
@@ -128,7 +125,7 @@ impl ProjectionEngine {
             return;
         }
 
-        let is_delimited = matches!(self.format, DetectedFormat::Csv | DetectedFormat::Tsv);
+        let is_delimited = self.format.has_header_line();
         let mut seen_keys: Vec<String> = Vec::new();
         let mut key_widths: BTreeMap<String, usize> = BTreeMap::new();
         let mut spans = Vec::new();
@@ -192,14 +189,15 @@ impl ProjectionEngine {
         }
     }
 
-    /// The sticky header row: column names in display order.
-    fn header_text(&self) -> String {
+    /// The sticky header row: column names in display order, the sorted
+    /// column (`sorted_by`) marked with an arrow.
+    fn header_text(&self, sorted_by: Option<(&str, bool)>) -> String {
         let mut header = String::new();
         for col in self.display_columns() {
             let name = self.escape(&col.name);
-            let label = match &self.sorted_by {
-                Some((c, desc)) if *c == col.name => {
-                    Cow::Owned(format!("{name}{}", if *desc { "↓" } else { "↑" }))
+            let label = match sorted_by {
+                Some((c, desc)) if c == col.name => {
+                    Cow::Owned(format!("{name}{}", if desc { "↓" } else { "↑" }))
                 }
                 _ => name,
             };
@@ -235,10 +233,9 @@ impl ProjectionEngine {
             return raw_row(self);
         }
 
-        self.span_pool.reset();
-        StructuralClassifier::scan_fields(self.format, line, &mut self.span_pool.spans);
+        StructuralClassifier::scan_fields(self.format, line, &mut self.spans);
 
-        if self.span_pool.spans.is_empty() {
+        if self.spans.is_empty() {
             return raw_row(self);
         }
 
@@ -247,8 +244,8 @@ impl ProjectionEngine {
         if is_expanded && self.format == DetectedFormat::JsonLines {
             let mut out_rows = Vec::new();
             out_rows.push(format!("{{ /* line {} */", buffer_line_idx));
-            let last = self.span_pool.spans.len() - 1;
-            for (i, span) in self.span_pool.spans.iter().enumerate() {
+            let last = self.spans.len() - 1;
+            for (i, span) in self.spans.iter().enumerate() {
                 let (key, val) = (
                     String::from_utf8_lossy(span.key(line)),
                     String::from_utf8_lossy(span.value(line)),
@@ -271,7 +268,9 @@ impl ProjectionEngine {
             let separator = if self.raw_ansi { "\x1b[0m│" } else { "│" };
             let mut row_buf = String::new();
             for col in self.display_columns() {
-                let value = self.find_field_value(&col.name, line);
+                let value = self
+                    .column_span(&col.name, line, &self.spans)
+                    .map_or(Cow::Borrowed(""), |span| unquoted_value(span, line));
                 row_buf.push_str(&pad_or_truncate_cell(&self.escape(&value), col.width));
                 row_buf.push_str(separator);
             }
@@ -281,31 +280,23 @@ impl ProjectionEngine {
         raw_row(self)
     }
 
-    fn find_field_value(&self, col_name: &str, line: &[u8]) -> String {
-        // Keys are compared in place (borrowed) rather than materialized as
-        // a String per span per cell; only the matched value is allocated.
-        for (i, span) in self.span_pool.spans.iter().enumerate() {
-            let is_match = match self.format {
-                DetectedFormat::JsonLines | DetectedFormat::Logfmt => {
-                    String::from_utf8_lossy(span.key(line)).as_ref() == col_name
-                }
-                DetectedFormat::Csv | DetectedFormat::Tsv => {
-                    if i < self.columns.len() {
-                        self.columns[i].name == col_name
-                    } else {
-                        format!("col_{}", i + 1) == col_name
-                    }
-                }
-                _ => col_name.is_empty(),
-            };
-
-            if is_match {
-                return String::from_utf8_lossy(span.value(line))
-                    .trim_matches('"')
-                    .to_string();
-            }
+    /// The field of `line` (scanned into `spans`) that column `col_name`
+    /// shows: by position on a CSV/TSV line, by key otherwise.
+    fn column_span<'s>(
+        &self,
+        col_name: &str,
+        line: &[u8],
+        spans: &'s [FieldSpan],
+    ) -> Option<&'s FieldSpan> {
+        if self.format.has_header_line() {
+            let index = self.columns.iter().position(|c| c.name == col_name)?;
+            spans.get(index)
+        } else {
+            // Compared borrowed: no String per span per cell.
+            spans
+                .iter()
+                .find(|s| String::from_utf8_lossy(s.key(line)) == col_name)
         }
-        String::new()
     }
 
     /// Assembles a window: the optional sticky header, then projected rows
@@ -318,25 +309,28 @@ impl ProjectionEngine {
         buffer: &mut Buffer,
         mut lines: WindowLines<'_>,
         content_rows: usize,
-        width: usize,
-        tabular: bool,
+        layout: &Layout,
     ) -> Result<ProjectedWindow, String> {
+        let Layout {
+            width,
+            tabular,
+            hscroll,
+            sorted_by,
+        } = *layout;
         let frozen = self.pinned_width();
         let header = (self.sticky_header && !self.columns.is_empty()).then(|| {
             clip_to_width(
-                scroll_keeping(self.header_text(), frozen, self.hscroll),
+                scroll_keeping(self.header_text(sorted_by), frozen, hscroll),
                 width,
             )
         });
         let capacity = content_rows.saturating_sub(header.is_some() as usize);
         // A CSV/TSV file's first line is the header row the column names
         // came from; under the sticky header it would show twice.
-        let header_line = (header.is_some()
-            && matches!(self.format, DetectedFormat::Csv | DetectedFormat::Tsv))
-        .then_some(1);
+        let header_line = (header.is_some() && self.format.has_header_line()).then_some(1);
 
         let mut rows = Vec::new();
-        let mut bottom_line = lines.first_hint();
+        let mut bottom_line = None;
         let mut at_eof = false;
         let mut cut_short = false;
         while rows.len() < capacity {
@@ -351,7 +345,6 @@ impl ProjectionEngine {
             let sub_rows = self.project_line(raw, line_no, tabular);
             let room = capacity - rows.len();
             cut_short = sub_rows.len() > room;
-            let hscroll = self.hscroll;
             // Table rows keep their pinned cells in place; an expanded
             // JSON line is a tree, not table-shaped, so all of it scrolls.
             let keep = if tabular && !self.expanded_lines.contains(&line_no) {
@@ -365,7 +358,7 @@ impl ProjectionEngine {
                     .take(room)
                     .map(|row| clip_to_width(scroll_keeping(row, keep, hscroll), width)),
             );
-            bottom_line = line_no;
+            bottom_line = Some(line_no);
         }
         if !at_eof && !cut_short {
             // The window filled exactly: peek one line to know whether the
@@ -382,7 +375,8 @@ impl ProjectionEngine {
     }
 
     /// The value of column `col_name` in `line` (quotes trimmed), or `None`
-    /// when the line has no such field. `spans` is scratch space.
+    /// when the line has no such field or it is empty `null`-typed (a
+    /// missing CSV/TSV cell). `spans` is scratch space.
     pub fn field_value(
         &self,
         col_name: &str,
@@ -390,26 +384,19 @@ impl ProjectionEngine {
         spans: &mut Vec<FieldSpan>,
     ) -> Option<String> {
         StructuralClassifier::scan_fields(self.format, line, spans);
-        let positional = matches!(self.format, DetectedFormat::Csv | DetectedFormat::Tsv);
-        let index = if positional {
-            Some(self.columns.iter().position(|c| c.name == col_name)?)
-        } else {
-            None
-        };
-        let span = match index {
-            Some(i) => spans.get(i)?,
-            None => spans
-                .iter()
-                .find(|s| String::from_utf8_lossy(s.key(line)).trim_matches('"') == col_name)?,
-        };
+        let span = self.column_span(col_name, line, spans)?;
         if span.val_type == FieldType::Null && span.value(line).is_empty() {
             return None;
         }
-        Some(
-            String::from_utf8_lossy(span.value(line))
-                .trim_matches('"')
-                .to_string(),
-        )
+        Some(unquoted_value(span, line).into_owned())
+    }
+}
+
+/// A field's value as text, surrounding quotes removed.
+fn unquoted_value<'l>(span: &FieldSpan, line: &'l [u8]) -> Cow<'l, str> {
+    match String::from_utf8_lossy(span.value(line)) {
+        Cow::Borrowed(s) => Cow::Borrowed(s.trim_matches('"')),
+        Cow::Owned(s) => Cow::Owned(s.trim_matches('"').to_string()),
     }
 }
 
@@ -422,14 +409,6 @@ pub enum WindowLines<'a> {
 }
 
 impl WindowLines<'_> {
-    /// Bottom line reported for a window that shows nothing.
-    fn first_hint(&self) -> usize {
-        match self {
-            WindowLines::From(top) => *top,
-            WindowLines::View(..) => 0,
-        }
-    }
-
     fn peek(&mut self, buffer: &mut Buffer) -> Result<Option<usize>, String> {
         match self {
             WindowLines::From(n) => {
@@ -453,6 +432,35 @@ impl WindowLines<'_> {
     }
 }
 
+/// A piece of projected text: an escape sequence, which takes no columns
+/// (only `-R` leaves any in projected text), or one character and its
+/// display width.
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    /// From ESC through the next ASCII letter (or the end of the text).
+    Escape(&'a str),
+    Char(char, usize),
+}
+
+/// The pieces of `text`, each with its byte offset. Every function below
+/// that measures or cuts projected text walks it this way, so they agree
+/// on where escape sequences end.
+fn pieces(text: &str) -> impl Iterator<Item = (usize, Piece<'_>)> {
+    let mut chars = text.char_indices();
+    std::iter::from_fn(move || {
+        let (i, ch) = chars.next()?;
+        if ch != '\x1b' {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            return Some((i, Piece::Char(ch, width)));
+        }
+        let end = chars
+            .by_ref()
+            .find(|(_, c)| c.is_ascii_alphabetic())
+            .map_or(text.len(), |(j, c)| j + c.len_utf8());
+        Some((i, Piece::Escape(&text[i..end])))
+    })
+}
+
 /// Sideways scroll that leaves the first `keep` display columns (the
 /// pinned cells of a table row) in place and scrolls only what follows.
 fn scroll_keeping(text: String, keep: usize, cols: usize) -> String {
@@ -460,21 +468,16 @@ fn scroll_keeping(text: String, keep: usize, cols: usize) -> String {
         return skip_columns(text, cols);
     }
     let mut used = 0;
-    let mut in_esc = false;
-    let mut split = text.len();
-    for (i, ch) in text.char_indices() {
-        if ch == '\x1b' {
-            in_esc = true;
-        } else if in_esc {
-            in_esc = !ch.is_ascii_alphabetic();
-        } else {
-            if used >= keep {
-                split = i;
-                break;
+    let split = pieces(&text)
+        .find_map(|(i, piece)| match piece {
+            Piece::Char(..) if used >= keep => Some(i),
+            Piece::Char(_, width) => {
+                used += width;
+                None
             }
-            used += UnicodeWidthChar::width(ch).unwrap_or(0);
-        }
-    }
+            Piece::Escape(_) => None,
+        })
+        .unwrap_or(text.len());
     let rest = text[split..].to_string();
     let mut out = text[..split].to_string();
     out.push_str(&skip_columns(rest, cols));
@@ -484,28 +487,17 @@ fn scroll_keeping(text: String, keep: usize, cols: usize) -> String {
 /// Drops the first `cols` display columns of projected text (horizontal
 /// scroll). Escape sequences (only present with `-R`) are kept so colour
 /// state survives the cut.
-pub fn skip_columns(text: String, cols: usize) -> String {
+fn skip_columns(text: String, cols: usize) -> String {
     if cols == 0 {
         return text;
     }
     let mut out = String::with_capacity(text.len());
     let mut used = 0;
-    let mut in_esc = false;
-    for ch in text.chars() {
-        if ch == '\x1b' {
-            in_esc = true;
-            out.push(ch);
-            continue;
-        }
-        if in_esc {
-            out.push(ch);
-            in_esc = !ch.is_ascii_alphabetic();
-            continue;
-        }
-        if used >= cols {
-            out.push(ch);
-        } else {
-            used += UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (_, piece) in pieces(&text) {
+        match piece {
+            Piece::Escape(seq) => out.push_str(seq),
+            Piece::Char(ch, _) if used >= cols => out.push(ch),
+            Piece::Char(_, width) => used += width,
         }
     }
     out
@@ -551,28 +543,21 @@ pub fn clip_to_width(text: String, width: usize) -> String {
     let limit = width.saturating_sub(1);
     let mut out = String::with_capacity(text.len().min(width * 4));
     let mut used = 0;
-    let mut in_esc = false;
     let mut saw_esc = false;
-    for ch in text.chars() {
-        if ch == '\x1b' {
-            in_esc = true;
-            saw_esc = true;
-            out.push(ch);
-            continue;
-        }
-        if in_esc {
-            out.push(ch);
-            if ch.is_ascii_alphabetic() {
-                in_esc = false;
+    for (_, piece) in pieces(&text) {
+        match piece {
+            Piece::Escape(seq) => {
+                saw_esc = true;
+                out.push_str(seq);
             }
-            continue;
+            Piece::Char(ch, w) => {
+                if used + w > limit {
+                    break;
+                }
+                out.push(ch);
+                used += w;
+            }
         }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > limit {
-            break;
-        }
-        out.push(ch);
-        used += w;
     }
     if saw_esc {
         out.push_str("\x1b[0m");
@@ -586,112 +571,92 @@ pub fn clip_to_width(text: String, width: usize) -> String {
 /// Display width of already-escaped projected text (no control characters
 /// other than ESC), escape sequences excluded, without allocating.
 fn display_width(text: &str) -> usize {
-    if text.is_ascii() && !text.contains('\x1b') {
+    if !text.contains('\x1b') {
         // Projected text is already escaped, so ASCII here is printable:
         // one column per byte.
-        return text.len();
-    }
-    if !text.contains('\x1b') {
-        return UnicodeWidthStr::width(text);
-    }
-    let mut width = 0;
-    let mut in_esc = false;
-    for c in text.chars() {
-        if c == '\x1b' {
-            in_esc = true;
-        } else if in_esc {
-            in_esc = !c.is_ascii_alphabetic();
+        return if text.is_ascii() {
+            text.len()
         } else {
-            width += UnicodeWidthChar::width(c).unwrap_or(0);
-        }
+            UnicodeWidthStr::width(text)
+        };
     }
-    width
+    pieces(text)
+        .map(|(_, piece)| match piece {
+            Piece::Char(_, w) => w,
+            Piece::Escape(_) => 0,
+        })
+        .sum()
 }
 
+/// Display width of a raw field value (it may hold control characters),
+/// escape sequences excluded; the byte length when it is not UTF-8.
 fn display_width_strip_ansi(bytes: &[u8]) -> usize {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        let stripped = strip_ansi_escapes(s);
-        UnicodeWidthStr::width(stripped.as_str())
-    } else {
-        bytes.len()
-    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return bytes.len();
+    };
+    let stripped: String = pieces(s)
+        .filter_map(|(_, piece)| match piece {
+            Piece::Char(ch, _) => Some(ch),
+            Piece::Escape(_) => None,
+        })
+        .collect();
+    UnicodeWidthStr::width(stripped.as_str())
 }
 
-fn strip_ansi_escapes(s: &str) -> String {
-    let mut clean = String::with_capacity(s.len());
-    let mut in_esc = false;
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_esc = true;
-        } else if in_esc {
-            if c.is_ascii_alphabetic() {
-                in_esc = false;
-            }
-        } else {
-            clean.push(c);
-        }
-    }
-    clean
-}
-
+/// `text` (escaped projected text) padded with spaces, or cut with `…`, to
+/// exactly `target_width` display columns.
 fn pad_or_truncate_cell(text: &str, target_width: usize) -> String {
     let cur_width = display_width(text);
-
+    let mut out = String::with_capacity(text.len() + target_width);
     if cur_width <= target_width {
-        let mut out = text.to_string();
-        for _ in 0..(target_width - cur_width) {
-            out.push(' ');
-        }
-        out
-    } else {
-        let max_content_width = target_width.saturating_sub(1);
-        let mut out = String::new();
-        let mut w = 0;
-        let mut in_esc = false;
-
-        for ch in text.chars() {
-            if ch == '\x1b' {
-                in_esc = true;
-                out.push(ch);
-                continue;
-            }
-            if in_esc {
-                out.push(ch);
-                if ch.is_ascii_alphabetic() {
-                    in_esc = false;
-                }
-                continue;
-            }
-
-            let ch_w = UnicodeWidthStr::width(ch.encode_utf8(&mut [0; 4]));
-            if w + ch_w > max_content_width {
-                out.push('…');
-                w += 1;
-                break;
-            }
-            out.push(ch);
-            w += ch_w;
-        }
-
-        if in_esc {
-            out.push_str("\x1b[0m");
-        }
-
-        while w < target_width {
-            out.push(' ');
-            w += 1;
-        }
-        out
+        out.push_str(text);
+        out.extend(std::iter::repeat_n(' ', target_width - cur_width));
+        return out;
     }
+    let max_content_width = target_width.saturating_sub(1);
+    let mut w = 0;
+    let mut open_escape = false;
+    for (_, piece) in pieces(text) {
+        match piece {
+            Piece::Escape(seq) => {
+                out.push_str(seq);
+                // Only an escape cut off by the end of the text is open.
+                open_escape = !seq.ends_with(|c: char| c.is_ascii_alphabetic());
+            }
+            Piece::Char(ch, ch_w) => {
+                if w + ch_w > max_content_width {
+                    out.push('…');
+                    w += 1;
+                    break;
+                }
+                out.push(ch);
+                w += ch_w;
+            }
+        }
+    }
+    if open_escape {
+        out.push_str("\x1b[0m");
+    }
+    out.extend(std::iter::repeat_n(' ', target_width.saturating_sub(w)));
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn table(width: usize) -> Layout<'static> {
+        Layout {
+            width,
+            tabular: true,
+            hscroll: 0,
+            sorted_by: None,
+        }
+    }
+
     #[test]
     fn projects_tabular_jsonl_with_cjk_alignment() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         let line1 = r#"{"user":"田中太郎","status":200,"role":"admin"}"#;
         let line2 = r#"{"user":"Bob","status":500,"role":"dev"}"#;
         let lines = vec![line1.as_bytes(), line2.as_bytes()];
@@ -705,7 +670,7 @@ mod tests {
 
     #[test]
     fn expands_inline_json_tree() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         let line = br#"{"level":"error","req":{"path":"/login"},"code":500}"#;
         proj.toggle_expand(1);
 
@@ -745,7 +710,7 @@ mod tests {
 
     #[test]
     fn tabular_and_raw_rows_never_carry_raw_control_bytes() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         let lines: [&[u8]; 2] = [br#"{"msg":"bell\u0007"}"#, b"{\"msg\":\"cr\rX\x1b[2J\"}"];
         proj.update_columns_from_lines(&lines);
         for line in lines {
@@ -775,7 +740,7 @@ mod tests {
 
     #[test]
     fn csv_columns_come_from_the_header_and_fit_their_values() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::Csv);
+        let mut proj = ProjectionEngine::new(DetectedFormat::Csv, false);
         let lines: [&[u8]; 3] = [b"name,age,city", b"alice,30,tokyo", b"bob,25,osaka"];
         proj.update_columns_from_lines(&lines);
         let cols: Vec<_> = proj
@@ -789,14 +754,14 @@ mod tests {
 
     #[test]
     fn header_and_rows_share_the_pinned_first_display_order() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         let lines: [&[u8]; 1] = [br#"{"a":"1","b":"2","c":"3"}"#];
         proj.update_columns_from_lines(&lines);
         proj.columns[2].pinned = true;
         proj.columns[0].hidden = true;
         let order: Vec<_> = proj.display_columns().map(|c| c.name.as_str()).collect();
         assert_eq!(order, ["c", "b"]);
-        assert_eq!(proj.header_text(), "c   │b   │");
+        assert_eq!(proj.header_text(None), "c   │b   │");
         assert_eq!(proj.project_line(lines[0], 1, true), ["3   │2   │"]);
     }
 
@@ -806,16 +771,16 @@ mod tests {
             std::env::temp_dir().join(format!("rust-less-proj-csv-{}.csv", std::process::id()));
         std::fs::write(&path, "name,age\nalice,30\nbob,25\n").unwrap();
         let mut buf = Buffer::new(crate::buffer::Source::File(path.clone()));
-        let mut proj = ProjectionEngine::new(DetectedFormat::Csv);
+        let mut proj = ProjectionEngine::new(DetectedFormat::Csv, false);
         proj.update_columns_from_lines(&[b"name,age", b"alice,30"]);
         let win = proj
-            .render_window(&mut buf, WindowLines::From(1), 5, 80, true)
+            .render_window(&mut buf, WindowLines::From(1), 5, &table(80))
             .unwrap();
         assert_eq!(win.header, None);
         assert_eq!(win.rows[0], "name │age │", "no sticky header: line 1 stays");
         proj.sticky_header = true;
         let win = proj
-            .render_window(&mut buf, WindowLines::From(1), 5, 80, true)
+            .render_window(&mut buf, WindowLines::From(1), 5, &table(80))
             .unwrap();
         assert_eq!(win.header.as_deref(), Some("name │age │"));
         assert_eq!(win.rows, ["alice│30  │", "bob  │25  │"]);
@@ -824,7 +789,7 @@ mod tests {
 
     #[test]
     fn expanded_json_has_no_trailing_comma() {
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         proj.toggle_expand(1);
         let rows = proj.project_line(br#"{"a":1,"b":2}"#, 1, false);
         assert_eq!(rows, ["{ /* line 1 */", "  \"a\": 1,", "  \"b\": 2", "}"]);
@@ -837,22 +802,22 @@ mod tests {
         let content: String = (1..=10).map(|i| format!("{{\"n\":{i}}}\n")).collect();
         std::fs::write(&path, content).unwrap();
         let mut buf = Buffer::new(crate::buffer::Source::File(path.clone()));
-        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines);
+        let mut proj = ProjectionEngine::new(DetectedFormat::JsonLines, false);
         proj.update_columns_from_lines(&[br#"{"n":1}"#]);
         proj.sticky_header = true;
 
         let win = proj
-            .render_window(&mut buf, WindowLines::From(1), 5, 80, true)
+            .render_window(&mut buf, WindowLines::From(1), 5, &table(80))
             .unwrap();
         assert!(win.header.is_some());
         assert_eq!(win.rows.len(), 4, "header takes one of the 5 rows");
-        assert_eq!(win.bottom_line, 4);
+        assert_eq!(win.bottom_line, Some(4));
         assert!(!win.at_eof);
 
         let win = proj
-            .render_window(&mut buf, WindowLines::From(7), 5, 80, true)
+            .render_window(&mut buf, WindowLines::From(7), 5, &table(80))
             .unwrap();
-        assert_eq!(win.bottom_line, 10);
+        assert_eq!(win.bottom_line, Some(10));
         assert!(win.at_eof, "the window ends exactly at the last line");
 
         let mut only_even = crate::view::ViewIndex::filtered(
@@ -862,12 +827,39 @@ mod tests {
             false,
         );
         let win = proj
-            .render_window(&mut buf, WindowLines::View(&mut only_even, 0), 5, 80, true)
+            .render_window(
+                &mut buf,
+                WindowLines::View(&mut only_even, 0),
+                5,
+                &table(80),
+            )
             .unwrap();
         assert_eq!(win.rows.len(), 2);
-        assert_eq!(win.bottom_line, 10);
+        assert_eq!(win.bottom_line, Some(10));
         assert!(win.at_eof);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_column_reads_the_same_field_for_cells_and_for_values() {
+        // A quoted logfmt key names its column as written, quotes and all;
+        // table cells and `field_value` (sort, statistics) must agree.
+        let mut proj = ProjectionEngine::new(DetectedFormat::Logfmt, false);
+        let line: &[u8] = br#""a"=1 b=2"#;
+        proj.update_columns_from_lines(&[line]);
+        let names: Vec<_> = proj.columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, ["\"a\"", "b"]);
+        let mut spans = Vec::new();
+        assert_eq!(
+            proj.field_value("\"a\"", line, &mut spans).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            proj.field_value("b", line, &mut spans).as_deref(),
+            Some("2")
+        );
+        assert_eq!(proj.project_line(line, 1, true), ["1   │2   │"]);
+        assert_eq!(proj.field_value("missing", line, &mut spans), None);
     }
 
     #[test]

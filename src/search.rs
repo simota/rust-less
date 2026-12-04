@@ -160,31 +160,7 @@ pub fn line_matches(raw: &[u8], pattern: &Regex) -> bool {
 mod tests {
     use super::*;
     use crate::buffer::Source;
-    use std::fs::File;
-    use std::io::Write;
-    use std::path::PathBuf;
-
-    fn temp_file(contents: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rust-less-search-test-{}-{}.txt",
-            std::process::id(),
-            rand_suffix()
-        ));
-        let mut f = File::create(&path).unwrap();
-        f.write_all(contents.as_bytes()).unwrap();
-        path
-    }
-    fn rand_suffix() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
+    use crate::test_util::temp_file;
 
     fn lines_fixture() -> String {
         let mut s = String::new();
@@ -206,7 +182,7 @@ mod tests {
 
     #[test]
     fn forward_search_lands_on_first_match_inclusive_of_start() {
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let mut buf = Buffer::new(Source::File(path.clone()));
         let re = Regex::new("ALPHA_TOKEN").unwrap();
         let found = find(&mut buf, &re, None, Direction::Forward, 1, true, 1).unwrap();
@@ -217,7 +193,7 @@ mod tests {
     #[test]
     fn repeat_search_sequence_matches_capture_evidence() {
         // search-forward-multi-match-repeat: /ALPHA_TOKEN -> 20; n -> 80; n -> 140; N -> 80.
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let mut buf = Buffer::new(Source::File(path.clone()));
         let re = Regex::new("ALPHA_TOKEN").unwrap();
 
@@ -243,7 +219,7 @@ mod tests {
 
     #[test]
     fn backward_search_from_eof() {
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let mut buf = Buffer::new(Source::File(path.clone()));
         let re = Regex::new("ALPHA_TOKEN").unwrap();
         let found = find(&mut buf, &re, None, Direction::Backward, 200, true, 1).unwrap();
@@ -264,7 +240,7 @@ mod tests {
 
     #[test]
     fn backward_search_reads_only_through_its_start_line() {
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let re = Regex::new("ALPHA_TOKEN").unwrap();
         // Scanned 64 bytes (about one line) at a time.
         let mut buf = Buffer::with_sizes(Source::File(path.clone()), 64, 128);
@@ -304,7 +280,7 @@ mod tests {
     #[test]
     fn backward_search_on_a_partly_read_buffer_matches_a_fully_read_one() {
         // The fully read buffer is what backward search used to start from.
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let re = Regex::new("ALPHA_TOKEN").unwrap();
         let mut full = Buffer::new(Source::File(path.clone()));
         full.ensure_full_read().unwrap();
@@ -492,7 +468,7 @@ mod tests {
 
     #[test]
     fn no_match_returns_none() {
-        let path = temp_file(&lines_fixture());
+        let path = temp_file(lines_fixture());
         let mut buf = Buffer::new(Source::File(path.clone()));
         let re = Regex::new("NOPE_NOT_HERE").unwrap();
         let found = find(&mut buf, &re, None, Direction::Forward, 1, true, 1).unwrap();
